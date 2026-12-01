@@ -1,13 +1,16 @@
-// cmd/goblin/main.go
+// cmd/grimoire/main.go
 //
-// Dispatcher multi-call. Reemplaza a cmd/busybox, que se borró junto con
-// la poda (ver HANDOFF.md). Expone los applets que sobrevivieron el recorte,
-// más pstree y los cinco verbos de contrato (goblinsubmit/pause/resume/kill/list).
-// En la migración a cgroups este dispatcher pasará a llamarse cmd/grimoire.
+// Dispatcher multi-call de goblin. Expone los applets del registry, pstree y
+// los cinco verbos de contrato (goblinsubmit/pause/resume/kill/list). El
+// binario se llama grimoire; sus symlinks (make install) despachan cada
+// applet por argv[0].
 package main
 
 import (
 	"fmt"
+	stdsort "sort"
+	"strings"
+
 	"goblin/pkg/applets/ash"
 	"goblin/pkg/applets/awk"
 	"goblin/pkg/applets/cat"
@@ -66,12 +69,9 @@ import (
 
 type runFunc func(stdio *core.Stdio, args []string) int
 
-// registry: applets despachables del árbol podado — los 37 que sobrevivieron
-// el recorte, pstree, los cinco verbos de contrato y los 8 applets de texto
-// que existían en pkg/applets pero no se despachaban (cut, diff, grep,
-// printf, sed, sort, tr, uniq).
-// Fuera a propósito (eliminados del árbol, ver HANDOFF.md):
-// dig, nc, ss, wget, logname, users, w, who, whoami, watch, ionice, top.
+// registry: applets despachables (51 en total), incluidos pstree y los cinco
+// verbos de contrato. El catálogo vive acá y pathscope lo refleja en su
+// copia, con un test de drift en cmd/grimoire/registry_test.go.
 var registry = map[string]runFunc{
 	"ash":             ash.Run,
 	"awk":             awk.Run,
@@ -126,6 +126,26 @@ var registry = map[string]runFunc{
 	"goblinlist":      goblinlist.Run,
 }
 
+// appletNames devuelve el catálogo ordenado; --list y --help lo comparten.
+func appletNames() []string {
+	names := make([]string, 0, len(registry))
+	for name := range registry {
+		names = append(names, name)
+	}
+	stdsort.Strings(names)
+	return names
+}
+
+func helpText() string {
+	return "uso: grimoire <applet> [args...]\n" +
+		"     grimoire --list\n\n" +
+		"applets: " + strings.Join(appletNames(), " ") + "\n"
+}
+
+func listText() string {
+	return strings.Join(appletNames(), "\n") + "\n"
+}
+
 func main() {
 	stdio := core.DefaultStdio()
 
@@ -135,15 +155,27 @@ func main() {
 		os.Exit(run(stdio, os.Args[1:]))
 	}
 
-	// Caso 2: invocado como "goblin <applet> [args...]"
+	// Caso 2: ayuda y catálogo, antes de intentar despachar un applet.
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "-h", "--help":
+			fmt.Fprint(os.Stdout, helpText())
+			return
+		case "--list":
+			fmt.Fprint(os.Stdout, listText())
+			return
+		}
+	}
+
+	// Caso 3: invocado como "grimoire <applet> [args...]"
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "uso: goblin <applet> [args...]")
+		fmt.Fprint(os.Stderr, helpText())
 		os.Exit(2)
 	}
 	name = os.Args[1]
 	run, ok := registry[name]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "goblin: applet desconocido: %s\n", name)
+		fmt.Fprintf(os.Stderr, "grimoire: applet desconocido: %s (ver grimoire --list)\n", name)
 		os.Exit(2)
 	}
 	os.Exit(run(stdio, os.Args[2:]))

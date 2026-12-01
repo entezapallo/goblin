@@ -7,13 +7,14 @@
 // Uso:
 //
 //	summon [--detach] [--name ID] [--memory M] [--cpu C] [--workers N]
-//	       [--orphan keep|kill|freeze] -- CMD [ARGS...]
+//	       [--timeout D] [--orphan keep|kill|freeze] -- CMD [ARGS...]
 package main
 
 import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 
 	"goblin/pkg/summon"
@@ -32,6 +33,11 @@ func resolveGG() string {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() {
 			return c
 		}
+	}
+	// Instalado con make install: gg queda en $(INSTDIR), que ya está en PATH.
+	// LookPath devuelve una ruta absoluta cuando el PATH la tiene.
+	if p, err := exec.LookPath("gg"); err == nil && p != "" {
+		return p
 	}
 	return "gg"
 }
@@ -62,6 +68,7 @@ func main() {
 	orphan := fs.String("orphan", "", "política al morir el instructor: keep|kill|freeze")
 	unborn := fs.String("unborn", "", "política si el goblin no nace: keep|kill|freeze")
 	headless := fs.String("headless", "", "política si el goblin muere con workers: keep|kill|freeze")
+	timeout := fs.Duration("timeout", 0, "máximo de espera por el paso (0 = sin límite)")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
 	}
@@ -84,6 +91,7 @@ func main() {
 		OrphanPolicy:   *orphan,
 		UnbornPolicy:   *unborn,
 		HeadlessPolicy: *headless,
+		StepTimeout:    *timeout,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "summon: %v\n", err)

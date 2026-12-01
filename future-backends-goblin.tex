@@ -1,0 +1,681 @@
+\documentclass[11pt,a4paper]{report}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{fontspec}
+\usepackage{xcolor}
+\usepackage{amsmath,amssymb}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{parskip}
+\usepackage{hyperref}
+\emergencystretch=2em
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!70!black,
+  urlcolor=red!70!black,
+  citecolor=green!60!black,
+  pdftitle={Future Backends: anatomía, API y runtime},
+  pdfauthor={apuntes para implementar un backend (goblin)}
+}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  framesep=4pt,
+  rulecolor=\color{gray!60},
+  tabsize=2,
+  showstringspaces=false,
+  commentstyle=\color{green!50!black},
+  keywordstyle=\color{blue!80!black},
+  xleftmargin=6pt,
+  xrightmargin=6pt
+}
+
+\title{\textbf{Future Backends: anatomía, API y runtime}\\
+       \large Guía para implementar un backend nuevo (caso goblin)}
+\author{Apuntes de trabajo}
+\date{Noviembre 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Este documento explica, desde cero y sin eufemismos, qué es un \emph{future backend}
+en el ecosistema R de \textsf{Futureverse}, cuál es la API que hay que implementar,
+cómo viaja la información entre el proceso que crea un future y el proceso que lo
+resuelve, y qué partes del runtime de R (SEXP, entornos, serialización, RNG,
+condiciones) hay que entender para escribir un backend nuevo y razonablemente
+correcto. La última parte mapea todo eso al caso concreto: un backend
+\texttt{future.goblin} con \emph{un goblin por script} y \emph{un step por future},
+y marca con enlaces de color los \emph{endpoints} del Futureverse que conviene
+tener abiertos mientras se implementa.
+\end{abstract}
+
+\tableofcontents
+
+\chapter{Qué es Futureverse y qué es un backend}
+
+\section{La idea en una frase}
+
+Futureverse separa dos cosas que en R están normalmente pegadas:
+\begin{enumerate}
+  \item \emph{describir} un cómputo que se va a ejecutar;
+  \item \emph{dónde y cómo} se ejecuta.
+\end{enumerate}
+El desarrollador escribe una vez la expresión con la API de \texttt{future};
+el usuario final elige el backend con \texttt{plan()}. Es el principio
+\emph{write once, run anywhere}. Un backend es, literalmente, el mecanismo que
+responde a la pregunta ``¿quién evalúa esta expresión y cómo le llega el
+resultado de vuelta?''.
+
+\section{Los tres verbos fundamentales}
+
+Toda la API pública se apoya en tres funciones:
+
+\begin{lstlisting}[language=R]
+f <- future(expr)      # crear el future (no bloquea; puede iniciar la evaluación)
+r <- resolved(f)       # preguntar si ya terminó (NO bloquea)
+v <- value(f)          # obtener el valor (SÍ bloquea si hace falta)
+\end{lstlisting}
+
+Existe una cuarta función, \texttt{result(f)}, que es \emph{backend API}: devuelve
+el objeto \texttt{FutureResult} completo (valor, \texttt{stdout}, condiciones,
+timestamps, RNG). \texttt{value(f)} es, en esencia, \texttt{result(f)\$value}
+después de pasar por la maquinaria de condiciones y errores.
+
+Los backends incluidos en \texttt{future} son:
+
+\begin{description}
+  \item[sequential] evalúa en el mismo proceso, al crear el future;
+  \item[multisession] procesos R en background en la misma máquina (PSOCK);
+  \item[multicore] \texttt{fork()} (no recomendado, no en Windows/GUI);
+  \item[cluster] conexiones PSOCK a workers locales o remotos.
+\end{description}
+
+Y los extensiones: \texttt{future.callr}, \texttt{future.mirai},
+\texttt{future.batchtools} (Slurm, SGE, LSF, TORQUE, OpenLava),
+\texttt{future.p2p} (experimental), y el nuestro, \texttt{future.goblin}.
+
+\section{La regla de oro para desarrolladores de paquetes}
+
+Un paquete \emph{nunca} llama a \texttt{plan()} dentro de sus funciones. El plan
+lo pone el usuario, preferentemente lo antes posible en el script o en un
+archivo \texttt{.future.R}. Si una función necesita cambiar el plan temporalmente,
+usa \texttt{with(plan(...), local = TRUE)} y lo deshace al salir. Esto es lo que
+permite que un backend nuevo funcione con código escrito antes de que existiera.
+
+\chapter{El pipeline: de la expresión al valor}
+
+\section{Secuencia completa}
+
+El flujo que recorre una expresión hasta convertirse en valor es este:
+
+\begin{lstlisting}
+  usuario:  f <- future({ expresion })
+     |
+     |  substitute() captura el AST (LANGSXP) sin evaluarlo
+     v
+  Future(): analiza globals (codetools / globals::globalsOf)
+     |     resuelve paquetes, semilla RNG, stdout, condiciones, etiqueta
+     v
+  objeto Future  =  ENVSXP con atributo class = c("GoblinFuture","Future",...)
+     |
+     |  run(f)  ->  makeFutureBackend(attr(f,"backend"))
+     v
+  launchFuture(backend, f)
+     |     getFutureData(f) = list(core, capture, context)
+     |     serializa con saveRDS() a un directorio temporal
+     v
+  WORKER:  Rscript worker.R  data.rds  result.rds
+     |     readRDS(data) -> future:::evalFuture(data) -> FutureResult
+     |     saveRDS(result, result.rds)  (escritura atomica: tmp + rename)
+     v
+  DRIVER:  resolved(f)  =  file.exists(result.rds) / estado del step
+           result(f)    =  readRDS(result.rds)
+           value(f)     =  relayed conditions + result$value
+\end{lstlisting}
+
+\section{Las tres capas de datos}
+
+\texttt{getFutureData(f, mc.cores = 1L)} empaqueta tres listas:
+
+\begin{description}
+  \item[\texttt{core}] \texttt{expr}, \texttt{globals}, \texttt{packages},
+        \texttt{seed}, \texttt{stdout}, \texttt{conditions}, \texttt{label},
+        \texttt{uuid}. Es lo que se va a evaluar.
+  \item[\texttt{capture}] cómo capturar \texttt{stdout}, qué clases de
+        condiciones interceptar, y los handlers de condiciones inmediatas
+        (\texttt{fileImmediateConditionHandler} en los backends de procesos).
+  \item[\texttt{context}] \texttt{strategiesR} (el plan heredado para futures
+        anidados), \texttt{backendPackages}, \texttt{forwardOptions}
+        (opciones \texttt{future.*}, \texttt{width}, \texttt{mc.cores}),
+        \texttt{reset} y \texttt{threads}. Es el ``estado del mundo'' que el
+        worker debe recrear para que el future se comporte igual que en local.
+\end{description}
+
+\texttt{getFutureBackendConfigs(f)} permite a un backend inyectar campos
+extra en esas listas; \texttt{future.callr} lo usa para poner handlers de
+condiciones inmediatas que escriben en archivos.
+
+\chapter{Representaciones en R: SEXP y runtime engine}
+
+Acá está el corazón de lo que hay que entender. R no tiene threads de usuario:
+tiene un intérprete monohilo con un estado global. Por eso ``paralelismo'' en R
+siempre significa \emph{más procesos}, no más hilos dentro de un proceso.
+
+\section{SEXP: el tipo universal}
+
+Todo en R es un \texttt{SEXP} (``S-expression''): una estructura C con un campo
+de tipo (\texttt{SEXPTYPE}) y varios campos de datos. Los que importan para un
+backend:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+Tipo C        & Nombre R típico & Papel en future \\
+\midrule
+\texttt{LANGSXP} & call / expresión & el AST capturado por \texttt{substitute()} \\
+\texttt{SYMSXP}  & símbolo         & nombres de variables en el AST \\
+\texttt{PROMSXP} & promise         & argumentos no evaluados, celdas de lazy eval \\
+\texttt{ENVSXP}  & environment     & \texttt{Future}, \texttt{FutureBackend}, globalenv \\
+\texttt{VECSXP}  & list            & \texttt{globals}, \texttt{FutureResult}, \texttt{getFutureData()} \\
+\texttt{STRSXP}  & character       & nombres de globals, clases, opciones \\
+\texttt{CHARSXP} & string interno  & el dato detrás de cada \texttt{STRSXP} \\
+\texttt{CLOSXP}  & closure         & funciones exportadas como globals \\
+\texttt{BUILTINSXP}/\texttt{SPECIALSXP} & primitivas & no se serializan, se referencian por nombre \\
+\texttt{EXTPTRSXP} & external pointer & \textbf{no exportable}: conexiones, manejadores C \\
+\texttt{WEAKREFSXP} & weak reference & \textbf{no exportable} \\
+\bottomrule
+\end{tabular}
+\caption{SEXPTYPEs relevantes para un backend.}
+\end{table}
+
+El objeto \texttt{Future} es un \texttt{ENVSXP} al que se le pone un atributo
+\texttt{class}. Dentro del entorno están los campos \texttt{expr},
+\texttt{globals}, \texttt{seed}, \texttt{state}, \texttt{backend},
+\texttt{result}, \texttt{uuid}, etc. Por eso \texttt{f\$expr} es acceso a un
+entorno y no a una lista: es rápido y evita copias, pero en el worker siempre
+se reconstruye a partir del RDS, no se comparte memoria.
+
+\section{Globals: qué se manda al worker}
+
+\texttt{future()} no manda el \texttt{globalenv()} completo. Usa análisis
+estático (\texttt{codetools::findGlobals}) para detectar qué símbolos libres
+aparecen en el AST, y luego busca sus valores en el entorno de llamada. El
+resultado es un \texttt{VECSXP} nombrado: una lista \texttt{globals} con un
+atributo \texttt{names} de tipo \texttt{STRSXP}.
+
+Cosas que no viajan bien:
+
+\begin{itemize}
+  \item conexiones abiertas, dispositivos gráficos, manejadores de base de datos;
+  \item punteros externos (\texttt{EXTPTRSXP}) y objetos R6/S4 que los contienen;
+  \item entornos con referencias circulares o very large objects;
+  \item objetos ocupados por hilos nativos (BLAS, CUDA, Gurobi\ldots).
+\end{itemize}
+
+\texttt{future} avisa con \texttt{assert\_no\_references()},
+\texttt{summarize\_size\_of\_globals()} y la opción
+\texttt{future.globals.onReference}; el paquete \texttt{marshal} existe para
+casos especiales. Un backend serio debe respetar
+\texttt{backend[["maxSizeOfObjects"]]} y llamar a
+\texttt{validateFutureGlobals.FutureBackend()}.
+
+\section{Serialización: qué cruza el límite del proceso}
+
+El protocolo de transporte es R serialization (RDS). En R $\geq 3.5$ el formato
+por defecto es versión 3; hay que mantener la misma versión de R en driver y
+worker o la deserialización falla con \texttt{error reading from connection}.
+El worker hace:
+
+\begin{lstlisting}[language=R]
+data   <- readRDS(data_path)          # list(core, capture, context)
+result <- future:::evalFuture(data)  # devuelve un FutureResult
+tmp    <- paste0(result_path, ".tmp")
+saveRDS(result, tmp); file.rename(tmp, result_path)   # atomico
+\end{lstlisting}
+
+Un \texttt{FutureResult} es una lista con clase \texttt{FutureResult} y campos:
+\texttt{value}, \texttt{visible}, \texttt{stdout}, \texttt{conditions},
+\texttt{rng}, \texttt{uuid}, \texttt{started}, \texttt{finished},
+\texttt{session\_uuid}, \texttt{r\_info}, \texttt{version}. La estructura es
+interna y está en evolución: conviene producirla con \texttt{evalFuture()} envez
+de construirla a mano.
+
+\section{El runtime engine que hay que respetar}
+
+\begin{description}
+  \item[\texttt{eval(SEXP, rho)}] el loop central. Toda evaluación ocurre en un
+        entorno \texttt{rho}. No hay paralelismo dentro de un \texttt{eval}.
+  \item[\texttt{R\_GlobalEnv}] el entorno global. Los futures ``limpios'' lo
+        limpian antes y después (\texttt{eraseGlobalenv}, \texttt{reset =
+        c("globalenv", "rng", "options", "envvars", "pwd", "plan", "threads")}).
+  \item[\texttt{R\_GlobalContext}] pila de contextos: cómo R sabe que está
+        dentro de un \texttt{tryCatch}, un bucle, una llamada, etc. Las
+        condiciones se propagan por acá.
+  \item[\texttt{R\_PendingInterrupt}] bandera de interrupción (Ctrl-C,
+        \texttt{tools::pskill}). Un backend que interrumpe debe matar el proceso,
+        no ``pedirle'' amablemente que pare.
+  \item[RNG] R mantiene \texttt{.Random.seed} en globalenv. Para paralelismo
+        reproducible se usa L'Ecuyer--CMRG con \texttt{parallel::nextRNGStream}.
+        \textbf{Ningún} método del backend puede leer ni escribir el RNG del
+        driver: por eso \texttt{future.callr} usa \texttt{with\_stealth\_rng()}
+        alrededor del spawn (un workaround para processx $<3.8.6$ que llamaba a
+        \texttt{get\_id()} y tocaba el RNG).
+  \item[Condiciones] \texttt{withCallingHandlers} intercepta
+        \texttt{message}/\texttt{warning}/\texttt{immediateCondition} mientras
+        se evalúa; \texttt{signalEarly()} las reenvía al driver antes de que
+        termine el future. En backends de procesos se escriben a archivos con
+        \texttt{fileImmediateConditionHandler}.
+  \item[\texttt{availableCores()}] de \texttt{parallelly}. Lee opciones como
+        \texttt{mc.cores}, cgroups, \texttt{R\_PARALLEL\_PORT}, etc. En futures
+        anidados se fija a 1 para evitar explosión de procesos.
+\end{description}
+
+\chapter{La API de backend, en detalle}
+
+\section{Los cinco componentes obligatorios}
+
+La spec versión 0.1.9-9000 (en migración desde \texttt{future} 1.40.0,
+2025-04-10) exige:
+
+\begin{enumerate}
+  \item Una función \emph{placeholder} \texttt{goblin()} que \textbf{nunca} se
+        llama. Debe tener \texttt{inherits(goblin, "future")} y
+        \texttt{attr(goblin, "factory") <- GoblinFutureBackend}.
+  \item Un constructor \texttt{GoblinFutureBackend(...)} que devuelve un objeto
+        de clase \texttt{c("GoblinFutureBackend", ..., "FutureBackend")}.
+  \item \texttt{launchFuture(backend, future, ...)}: inicia la evaluación y
+        devuelve invisibly el future ya clasificado como \texttt{GoblinFuture}.
+  \item \texttt{resolved.GoblinFuture(x, ...)}: pregunta no bloqueante.
+  \item \texttt{result.GoblinFuture(future, ...)}: devuelve el
+        \texttt{FutureResult}; bloquea hasta que esté listo.
+\end{enumerate}
+
+Con eso, \texttt{plan(future.goblin::goblin)} ya funciona y
+\texttt{future()}/\texttt{value()} se comportan como con cualquier backend.
+
+\section{Métodos auxiliares que conviene implementar}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llp{7.2cm}}
+\toprule
+Método & Generic & Para qué sirve \\
+\midrule
+\texttt{nbrOfWorkers}   & \texttt{future} & total de workers disponibles \\
+\texttt{nbrOfFreeWorkers} & \texttt{future} & cuántos están libres; lo usa \texttt{waitForWorker()} \\
+\texttt{listFutures}    & \texttt{FutureBackend} & inventario para \texttt{print()} y \texttt{stopWorkers()} \\
+\texttt{interruptFuture}& \texttt{FutureBackend} & cancelación / Ctrl-C \\
+\texttt{stopWorkers}    & \texttt{FutureBackend} & limpieza al cambiar de \texttt{plan()} \\
+\texttt{validateFutureGlobals} & \texttt{FutureBackend} & límite de tamaño de globals \\
+\texttt{getFutureBackendConfigs} & \texttt{future} & inyectar handlers de condiciones \\
+\bottomrule
+\end{tabular}
+\caption{Superficie adicional del backend.}
+\end{table}
+
+\section{Reglas que la spec impone (y que la conformance test detecta)}
+
+\begin{itemize}
+  \item \texttt{launchFuture()}, \texttt{resolved()} y \texttt{result()}
+        \textbf{no deben modificar el RNG}.
+  \item \texttt{resolved()} debe devolver \texttt{FALSE} mientras no se pueda
+        establish el estado; puede devolver \texttt{FALSE} por timeout, pero
+        una vez que devolvió \texttt{TRUE} debe seguir devolviendo \texttt{TRUE}.
+  \item \texttt{resolved()} sólo puede bloquear en el caso de un future aún no
+        lanzado: debe llamar a \texttt{run(f)}.
+  \item \texttt{result()} debe ser idempotente: si ya hay resultado, devolverlo;
+        si no, bloquear hasta tenerlo.
+  \item Fallos de comunicación se señalan con \texttt{FutureError()},
+        \texttt{FutureInterruptError()} o \texttt{UnexpectedFutureResultError()}.
+  \item \texttt{launchFuture()} debe respetar \texttt{globals(f)} y
+        \texttt{packages(f)}; en caso de-worker muerto, debe fallar rápido.
+\end{itemize}
+
+\section{Cómo \texttt{plan()} encuentra al backend}
+
+\texttt{plan()} recibe una función o un nombre. La función placeholder lleva
+atributos que el motor lee:
+
+\begin{lstlisting}[language=R]
+goblin <- function(..., workers = parallelly::availableCores(),
+                   memory = NULL, cpu = NULL) {
+  stop("INTERNAL ERROR: future.goblin::goblin() must never be called")
+}
+class(goblin) <- c("goblin", "multiprocess", "future", "function")
+attr(goblin, "init") <- TRUE
+attr(goblin, "tweakable") <- c("workers", "memory", "cpu")
+attr(goblin, "factory") <- GoblinFutureBackend
+\end{lstlisting}
+
+\texttt{makeFutureBackend(evaluator)} lee \texttt{attr(evaluator, "factory")},
+combina los \texttt{tweaks} con los \texttt{formals} de la función, crea un
+entorno puente y llama al factory con \texttt{do.call(factory, args, envir)}.
+El resultado queda guardado como \texttt{attr(evaluator, "backend")} para no
+recrearlo en cada \texttt{future()}. \texttt{tweak(goblin, workers=4)} funciona
+porque \texttt{makeFutureBackend()} conoce esos atributos.
+
+\section{Registro S3 y funciones privadas}
+
+\texttt{future} tiene muchas funciones ``protected'' que no se exportan
+(\texttt{evalFuture}, \texttt{getFutureData}, \texttt{FutureRegistry},
+\texttt{waitForWorker}, \texttt{assertOwner}, \texttt{signalEarly},
+\texttt{import\_future}). El patrón de \texttt{future.callr} es importarlas en
+\texttt{.onLoad()} con un helper propio:
+
+\begin{lstlisting}[language=R]
+import_future <- function(name, mode = "function", default = NULL) {
+  ns <- asNamespace("future")
+  if (exists(name, envir = ns, mode = mode, inherits = FALSE))
+    get(name, envir = ns, mode = mode) else default
+}
+evalFuture <- getFutureData <- NULL
+.onLoad <- function(libname, pkgname) {
+  evalFuture   <<- import_future("evalFuture")
+  getFutureData <<- import_future("getFutureData")
+  FutureRegistry <<- import_future("FutureRegistry", mode = "environment")
+  registerS3method("getFutureBackendConfigs", "GoblinFuture",
+                   getFutureBackendConfigs.GoblinFuture)
+}
+\end{lstlisting}
+
+\chapter{Anatomía de un backend real: \texttt{future.callr}}
+
+Es el mejor modelo para un backend de procesos efímeros. Su archivo clave es
+\texttt{R/CallrFutureBackend-class.R}.
+
+\section{El constructor}
+
+\begin{lstlisting}[language=R]
+CallrFutureBackend <- function(workers = availableCores(), supervise = FALSE, ...) {
+  core <- FutureBackend(
+    reg = "workers-callr", workers = workers, supervise = supervise,
+    timeout = getOption("future.wait.timeout", 30*24*60*60),
+    delta   = getOption("future.wait.interval", 0.01),
+    alpha   = getOption("future.wait.alpha", 1.01), ...)
+  core[["futureClasses"]] <- c("CallrFuture", core[["futureClasses"]])
+  structure(core, class = c("CallrFutureBackend",
+                            "MultiprocessFutureBackend", class(core)))
+}
+\end{lstlisting}
+
+\section{El lanzamiento}
+
+\begin{lstlisting}[language=R]
+launchFuture.CallrFutureBackend <- function(backend, future, ...) {
+  assertOwner(future)                       # quien crea = quien resuelve
+  data <- getFutureData(future, mc.cores = 1L)
+  func <- function(data_env) future:::evalFuture(data_env[["data"]])
+  future[["backend"]] <- backend
+  waitForWorker(backend, workers = backend[["workers"]],
+                registry = FutureRegistry)   # blocking si no hay slot
+  FutureRegistry("workers-callr", action = "add", future = future)
+  with_stealth_rng({
+    future[["process"]] <- callr::r_bg(func,
+      args = list(list2env(list(data = data), parent = emptyenv())),
+      stdout = if (isTRUE(future[["stdout"]])) "|" else NA,
+      stderr = NULL)
+  })
+  future[["state"]] <- "running"
+  invisible(future)
+}
+\end{lstlisting}
+
+Puntos importantes:
+
+\begin{itemize}
+  \item \texttt{data} se pasa dentro de un \texttt{ENVSXP} con padre
+        \texttt{emptyenv()} para que \texttt{callr} no mezcle el contenido del
+        future en el stack de llamadas.
+  \item \texttt{waitForWorker()} es el semáforo: el backend admite $N$ futures
+        concurrentes y el que llega número $N+1$ espera a que se libere uno.
+  \item \texttt{FutureRegistry} es un estado compartido en el namespace de
+        \texttt{future}; por eso se importa por referencia, no por copia.
+  \item \texttt{stderr = NULL}: capturar stderr hace que
+        \texttt{process\$is\_alive()} quede siempre en \texttt{TRUE} (workaround
+        documentado en el repo).
+\end{itemize}
+
+\section{Resolución y resultado}
+
+\texttt{resolved.CallrFuture()} llama a \texttt{NextMethod()} (que ya marcó
+\texttt{state == "finished"} si hay resultado), pregunta
+\texttt{process\$is\_alive()}, y recolecta condiciones inmediatas de los
+archivos. \texttt{result.CallrFuture()} hace \texttt{await()}: poll con backoff
+geométrico $\delta \cdot \alpha^{i-1}$, tiempo límite
+\texttt{future.wait.timeout}, y al terminar \texttt{process\$get\_result()},
+registra el resultado, saca el future del registry y llama a
+\texttt{process\$cleanup()}. Si el proceso murió sin resultado, construye un
+\texttt{FutureInterruptError} con diagnóstico post-mortem (PID, exit code,
+globals no exportables, tamaño de globals).
+
+\section{Otros modelos para comparar}
+
+\begin{description}
+  \item[\texttt{future.batchtools}] genera un script R, lo envía a un scheduler,
+        y el resultado vuelve en un archivo \texttt{.rds}. Es el parentesco más
+        cercano a goblin: ``submit + archivo de resultado''.
+  \item[\texttt{future.mirai}] usa daemonos persistentes y transporte de baja
+        latencia; dos variantes: \texttt{mirai\_multisession} y
+        \texttt{mirai\_cluster}.
+  \item[\texttt{future.p2p}] transporte experimental peer-to-peer, útil para
+        ver cómo se abstrae el canal de resultados.
+\end{description}
+
+\chapter{Checklist para implementar un backend nuevo}
+
+\begin{enumerate}
+  \item \textbf{Elegir el transporte}: proceso efímero por future (callr),
+        pool persistente (cluster/mirai), o scheduler (batchtools/goblin).
+        Esto decide casi todas las demás decisiones.
+  \item \textbf{Fijar el contrato de datos}: ruta del RDS de entrada, ruta del
+        RDS de resultado, directorio de trabajo, archivo de \texttt{status}.
+        La escritura del resultado debe ser atómica.
+  \item \textbf{Implementar el worker R}: \texttt{readRDS} $\to$
+        \texttt{evalFuture} $\to$ \texttt{saveRDS}. Capturar \texttt{stdout} y
+        conditions con los handlers del \texttt{capture} config.
+  \item \textbf{Escribir los cinco componentes} de la API + los auxiliares.
+  \item \textbf{Concurrencia}: decidir $N$ workers, implementar
+        \texttt{nbrOfWorkers}/\texttt{nbrOfFreeWorkers}, usar
+        \texttt{waitForWorker()} y \texttt{FutureRegistry}.
+  \item \textbf{RNG}: envolver TODO spawn con \texttt{with\_stealth\_rng()};
+        nunca tocar \texttt{.Random.seed} en el driver.
+  \item \textbf{Anidamiento}: respetar \texttt{strategiesR} del context y
+        \texttt{mc.cores = 1L}; si el usuario quiere $workers > 1$ en un
+        nivel interior, debe usar \texttt{I()}.
+  \item \textbf{Interrupciones}: \texttt{interruptFuture()} debe matar el
+        subárbol de procesos, no sólo el líder. Y \texttt{cancel()} debe
+        pasar por ahí.
+  \item \textbf{Limpieza}: \texttt{stopWorkers()} cancela todos los futures,
+        resetea el registry y borra directorios/cgroups.
+  \item \textbf{Conformance}: \texttt{future.tests::check(plan =
+        "future.goblin::goblin")} hasta que salga 0.
+  \item \textbf{Diagnóstico}: mensajes de error con PID, exit code,
+        post-mortem de globals no exportables.
+\end{enumerate}
+
+\chapter{El caso goblin: un goblin por script, un step por future}
+
+Acá converge todo lo anterior. No hace falta un pool de workers ni un goblin
+por future: goblin ya tiene la jerarquía \texttt{goblin $\to$ step $\to$ worker}
+y el actor soporta varios steps concurrentes. \texttt{actor.go}, en el handler
+de \texttt{submit}, crea \texttt{step-N}, aplica \texttt{Terms} (memory, cpu,
+pids), compila \texttt{Rules} con \texttt{contract.CompileAll()} y guarda
+\texttt{Labels}.
+
+\section{Mapeo exacto}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+Concepto future & Concepto goblin \\
+\midrule
+\texttt{plan(goblin, ...)} & una sesión \texttt{summon} (un goblin para el script) \\
+\texttt{future(expr)} & un \texttt{submit} NDJSON: \texttt{step-N} \\
+\texttt{globals}/\texttt{packages} & RDS entregado al worker R del step \\
+\texttt{workers}/\texttt{memory}/\texttt{cpu} & \texttt{Event.Terms} \\
+reglas por future & \texttt{Event.Rules} (\texttt{RuleSpec} JSON) \\
+\texttt{label}/\texttt{metadata} & \texttt{Event.Labels} $\to$ \texttt{GOBLIN\_LABEL\_*} \\
+\texttt{stdout}/\texttt{conditions} & pipes del step + archivos de condiciones \\
+\texttt{result(f)} & \texttt{result.rds} en \texttt{GOBLIN\_WORKDIR} \\
+\texttt{interrupt}/\texttt{cancel} & evento \texttt{kill} o \texttt{gg kill} \\
+\texttt{stopWorkers()} & cerrar el pipe de liveness: muere todo \\
+\bottomrule
+\end{tabular}
+\caption{Correspondencia entre la API de future y el protocolo de goblin.}
+\end{table}
+
+\section{API propuesta}
+
+\begin{lstlisting}[language=R]
+plan(future.goblin::goblin, memory = 2048, cpu = 2)
+
+f <- goblin_future(
+  entrenar(x),
+  memory = 512, cpu = 1,
+  labels = c(part = "1"),
+  rules = c(
+    'abort_when {match "CUDA out of memory" in stderr}',
+    'fail_when  {gt time 2h}',
+    'notify_when {not {eq oom_count 0}}'
+  )
+)
+value(f)
+\end{lstlisting}
+
+\texttt{goblin\_future()} es un envoltorio de \texttt{future::future()} que
+le adosa los metadatos al objeto \texttt{Future} (recordá: es un \texttt{ENVSXP},
+así que \texttt{f\$goblin <- list(...)}) y \texttt{launchFuture()} los lee para
+armar el \texttt{Event}. Las reglas se convierten a \texttt{RuleSpec} JSON con
+un helper nuevo de ~20 líneas, \texttt{gash --rule-json '...'}, que reutiliza
+el parser existente \texttt{gash.ParseRule()} y evita reescribir la DSL en R.
+
+\section{Riesgos concretos}
+
+\begin{itemize}
+  \item \textbf{cgroups}: hace falta cgroup v2 con \texttt{cpu memory pids}
+        delegados al usuario. \texttt{gg discover} debe fallar temprano y con
+        mensaje claro.
+  \item \textbf{\texttt{pids.max}} cuenta threads: un R con OpenBLAS necesita
+        un techo generoso; mejor no pasar \texttt{--workers} por step.
+  \item \textbf{PATH}: \texttt{summon} directo no carga \texttt{pathscope};
+        resolver binarios con \texttt{Sys.which()} y fijar
+        \texttt{XDG\_RUNTIME\_DIR}. Si se usa \texttt{gash}, el core del
+        PATH privado ya incluye las utilidades POSIX habituales, así que
+        no hace falta declararlas en \texttt{include}.
+  \item \textbf{liveness}: con \texttt{summon} adjunto, al cerrar el script se
+        cierra el pipe y \texttt{on\_orphan} mata todo. Con \texttt{--detach}
+        hay que mandar \texttt{kill} en \texttt{on.exit()}.
+  \item \textbf{espera por step}: \texttt{WaitClosed} ya no tiene el timeout
+        fijo de 5 minutos que mataba jobs largos. Por defecto espera sin
+        límite; para acotarlo, \texttt{GOBLIN\_STEP\_TIMEOUT} o
+        \texttt{summon --timeout}. \texttt{Close()} espera 15 s y luego mata
+        el goblin aunque \texttt{on\_orphan=keep} tenga pasos vivos.
+  \item \textbf{hooks y restos}: los hooks \texttt{on\_job\_exit}/\texttt{on\_error}
+        tienen un techo de 30 s y corren en el \texttt{workdir} del step;
+        \texttt{on\_leftover term N} viaja por \texttt{Event.LeftoverSeconds} y
+        se aplica por step, no globalmente.
+  \item \textbf{observabilidad}: el resumen global se compacta con retención
+        de 30 días y \texttt{notifications.jsonl} se rota a \texttt{.1} al
+        superar 4 MiB; \texttt{orb} lee ambos para no perder el historial.
+  \item \textbf{compatibilidad}: apuntar a \texttt{future} $\geq 1.40$ (API
+        nueva); la spec advierte que los campos de \texttt{FutureResult} pueden
+        cambiar.
+\end{itemize}
+
+\chapter{Endpoints del Futureverse para ponerle color}
+
+Estos son los recursos concretos que conviene tener abiertos (enlaces de color
+en el PDF): la spec, la referencia de la clase, los backends de ejemplo, el
+test de conformidad y los archivos fuente exactos dentro de los repositorios.
+Los que llevan ``$\star$'' son imprescindibles.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{p{5.2cm}p{8.3cm}}
+\toprule
+Endpoint & Qué leer ahí \\
+\midrule
+\href{https://future.futureverse.org/articles/future-6-future-api-backend-specification.html}{\texttt{backend spec}} $\star$
+ & La spec canónica de la API de backend: los 5 componentes, reglas de RNG, \texttt{resolved}/\texttt{result}. \\
+\href{https://future.futureverse.org/reference/FutureBackend-class.html}{\texttt{?FutureBackend}} $\star$
+ & Generics \texttt{launchFuture}, \texttt{listFutures}, \texttt{interruptFuture}, \texttt{stopWorkers}, \texttt{validateFutureGlobals}. \\
+\href{https://future.futureverse.org/reference/plan.html}{\texttt{?plan}}
+ & Cómo se resuelve un strategy, \texttt{tweak()}, \texttt{with(plan, local=TRUE)}. \\
+\href{https://future.futureverse.org/articles/future-2b-backend.html}{\texttt{future-2b-backend}}
+ & Inventario de backends y qué garantías ofrece cada uno. \\
+\href{https://future.futureverse.org/articles/future-1-overview.html}{\texttt{future-1-overview}}
+ & Modelo mental, globals, RNG, condiciones. \\
+\href{https://future.futureverse.org/articles/future-3-topologies.html}{\texttt{future-3-topologies}}
+ & \texttt{plan(list(...))}, anidamiento, protección contra sobreuso de CPU. \\
+\href{https://future.futureverse.org/articles/future-2-output.html}{\texttt{future-2-output}}
+ & Captura y relay de \texttt{stdout}/\texttt{message}/\texttt{warning}. \\
+\href{https://future.tests.futureverse.org/}{\texttt{future.tests}} $\star$
+ & \texttt{future.tests::check(plan = "future.goblin::goblin")}: el árbitro de conformidad. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-01-FutureBackend-class.R}{\texttt{backend\_api-01\ldots{}}} $\star$
+ & Implementación de \texttt{FutureBackend()}, \texttt{makeFutureBackend()}. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-Future-class.R}{\texttt{backend\_api-Future\ldots{}}} $\star$
+ & \texttt{Future()}, \texttt{run()}, \texttt{getFutureData()}, \texttt{getFutureContext()}. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-evalFuture.R}{\texttt{evalFuture.R}} $\star$
+ & \texttt{evalFuture()}: cómo se evalúa el data en el worker. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-FutureRegistry.R}{\texttt{FutureRegistry.R}}
+ & Registry compartido de futures activos. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-waitForWorker.R}{\texttt{waitForWorker.R}}
+ & El semáforo de workers. \\
+\href{https://github.com/futureverse/future.callr/blob/develop/R/CallrFutureBackend-class.R}{\texttt{CallrFutureBackend.R}} $\star$
+ & La implementación de referencia a copiar. \\
+\href{https://github.com/futureverse/future.batchtools}{\texttt{future.batchtools}}
+ & El pariente de ``submit + archivo de resultado''. \\
+\href{https://github.com/futureverse/parallelly/blob/develop/R/makeNodePSOCK.R}{\texttt{makeNodePSOCK.R}}
+ & Cómo se arma la línea de comandos de un worker (útil si se usa \texttt{cluster}). \\
+\href{https://github.com/futureverse/globals}{\texttt{globals}}
+ & Cómo se detectan y exportan los globals. \\
+\href{https://github.com/futureverse/marshal}{\texttt{marshal}}
+ & Serialización de objetos no exportables. \\
+\bottomrule
+\end{tabular}
+\caption{Endpoints (documentación y código) a resaltar.}
+\end{table}
+
+\section{Endpoints como ``puntos de extensión'' dentro del código}
+
+Además de las URLs, hay funciones concretas que son los \emph{endpoints} donde
+nuestro backend enchufa:
+
+\begin{lstlisting}
+future::plan()                         -> attr(factory)
+future:::makeFutureBackend()           -> attr(tweaks), formals(factory)
+future:::launchFuture()                -> launchFuture.GoblinFutureBackend
+future:::getFutureData()               -> list(core, capture, context)
+future:::evalFuture()                  -> se ejecuta DENTRO del worker
+future:::getFutureBackendConfigs()     -> inyecta handlers de condiciones
+future:::FutureRegistry()              -> inventario compartido
+future:::waitForWorker()               -> semáforo de concurrencia
+future:::signalEarly()                 -> relay de condiciones inmediatas
+future:::assertOwner()                 -> mismo proceso dueño del future
+future:::with_stealth_rng() (callr)    -> protege el RNG del driver
+\end{lstlisting}
+
+\chapter{Glosario rápido}
+
+\begin{description}
+  \item[SEXP] estructura base de datos de R; todo objeto es un SEXP.
+  \item[ENVSXP] entorno; el \texttt{Future} y el \texttt{FutureBackend} son entornos.
+  \item[LANGSXP] nodo de lenguaje (AST) capturado por \texttt{substitute()}.
+  \item[RDS] formato de serialización de R; versión 3 desde R 3.5.
+  \item[globals] variables libres que el future necesita del entorno de llamada.
+  \item[FutureResult] paquete de valor, salida, condiciones y metadatos del worker.
+  \item[immediateCondition] condición que se quiere reenviar antes de que termine el future.
+  \item[L'Ecuyer--CMRG] generador usado por \texttt{parallel} para streams de RNG independientes.
+  \item[PSOCK] socket TCP usado por los workers de \texttt{cluster}/\texttt{multisession}.
+  \item[cgroup v2] frontera de contención de goblin: \texttt{cpu.max}, \texttt{memory.max}, \texttt{pids.max}, \texttt{cgroup.freeze}, \texttt{cgroup.kill}.
+\end{description}
+
+\end{document}

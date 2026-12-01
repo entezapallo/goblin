@@ -52,9 +52,10 @@ func main() {
 		DeathPipeFD:  deathFD,
 		OwnerPID:     ownerPID,
 		GGPath:       ggPath,
-		GuardBin:     os.Getenv("GOBLIN_GUARD"),  // supervisor de liveness
-		OrphanPolicy: os.Getenv("GOBLIN_ORPHAN"), // keep | kill | freeze
-		NotifyHook:   os.Getenv("GOBLIN_NOTIFY"), // sh -c para notify_when
+		GuardBin:     os.Getenv("GOBLIN_GUARD"),        // supervisor de liveness
+		WorkDirRoot:  os.Getenv("GOBLIN_WORKDIR_ROOT"), // cwd fijo (config de pathscope)
+		OrphanPolicy: os.Getenv("GOBLIN_ORPHAN"),       // keep | kill | freeze
+		NotifyHook:   os.Getenv("GOBLIN_NOTIFY"),       // sh -c para notify_when
 		OnComplete:   os.Getenv("GOBLIN_ON_COMPLETE"),
 		OnFail:       os.Getenv("GOBLIN_ON_FAIL"),
 	}

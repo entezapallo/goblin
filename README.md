@@ -54,12 +54,13 @@ orb                 # TUI: j/k, p/r/x, ?, q
 | `orb` | TUI estilo `btm` para observar y actuar |
 | `grimoire` | Los applets del fork (multi-call) |
 
-También está `scripts/gg`, el superset de cgroups v2 (`discover`, `create`, `limit`, `freeze`, `kill`, `sweep`, …).
+También está `scripts/gg`, el superset de cgroups v2 (`discover`, `create`, `limit`, `freeze`, `kill`, `sweep`, …); `make install` lo instala como `gg`.
 
 ## Documentación
 
 - [Getting started](docs/getting-started.md) — instalación, requisitos y primer job.
 - [La DSL `gash`](docs/gash.md) — sintaxis completa de `.gsh` y reglas.
+- [PATH privado](docs/pathscope.md) — el "lesser chroot" por goblin y su config.
 - [Lógica](docs/logica.md) — modelo mental, estados, garantías y decisiones.
 - [Tools](docs/tools.md) — los binarios y `gg` uno por uno.
 - [Using](docs/using.md) — casos de uso, observabilidad y troubleshooting.
@@ -68,7 +69,7 @@ También está `scripts/gg`, el superset de cgroups v2 (`discover`, `create`, `l
 ## Verificación
 
 ```bash
-go test ./...       # 51 paquetes
+go test -p 1 ./...  # todos los paquetes (serializado: los tests anidan go build)
 make test-gg        # prueba end-to-end contra cgroupfs real
 ```
 

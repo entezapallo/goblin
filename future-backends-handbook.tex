@@ -1,0 +1,797 @@
+\documentclass[11pt,a4paper]{report}
+
+\usepackage[margin=2.1cm,left=4.6cm,marginparwidth=3.5cm,marginparsep=0.55cm]{geometry}
+\reversemarginpar
+\usepackage{fontspec}
+\usepackage{xcolor}
+\usepackage{amsmath,amssymb}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{parskip}
+\usepackage{hyperref}
+\emergencystretch=2em
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!70!black,
+  urlcolor=red!70!black,
+  citecolor=green!60!black,
+  pdftitle={Future Backends — apuntes al margen},
+  pdfauthor={ejemplar anotado}
+}
+
+\definecolor{sepia}{HTML}{6B4423}
+\definecolor{note}{HTML}{B8860B}
+\definecolor{codebg}{HTML}{F5F2EA}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  frame=single,
+  backgroundcolor=\color{codebg},
+  framesep=5pt,
+  rulecolor=\color{gray!60},
+  tabsize=2,
+  showstringspaces=false,
+  commentstyle=\color{green!50!black},
+  keywordstyle=\color{blue!80!black},
+  xleftmargin=6pt,
+  xrightmargin=6pt
+}
+
+% ---- La nota al margen: el corazón del ejemplar -------------------------
+\newcommand{\apunte}[2][Nota]{%
+  \marginpar{\raggedright\scriptsize\colorbox{note!12}{%
+    \parbox[t]{\dimexpr\marginparwidth-8pt\relax}{%
+      \strut\textbf{\textsc{\color{sepia}#1}}.\,#2\strut}}}}
+
+\newcommand{\trampa}[1]{\apunte[Trampa]{#1}}
+\newcommand{\fuente}[1]{\apunte[Fuente]{#1}}
+\newcommand{\inv}[1]{\apunte[Invariante]{#1}}
+\newcommand{\truco}[1]{\apunte[Truco]{#1}}
+
+\title{\textbf{Future Backends}\\[0.4em]
+       \large Apuntes al margen para escribir uno\\
+       \itshape Ejemplar anotado del Príncipe Mestizo}
+\author{Anotaciones de campo}
+\date{Noviembre 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{quote}\itshape
+El texto central es la letra impresa: lo que la documentación dice.\\
+Los márgenes son lo que aprendí ejecutándola. Ahí está la parte útil.
+\end{quote}
+
+\tableofcontents
+
+\chapter{Necesito separar la descripción del cómputo de su ejecución}
+
+El problema que resuelve \texttt{future} no es ``paralelizar''. Es más
+estrecho y más importante: \emph{evitar que el código que describe un cálculo
+tenga que saber dónde se va a calcular}. Si un paquete escribe
+\texttt{future\_lapply(...)} o \texttt{f <- future(expr)}, el usuario puede
+cambiar \texttt{plan(sequential)} por \texttt{plan(multisession)}, por
+\texttt{plan(future.callr::callr)} o por el backend nuestro sin tocar una sola
+línea de ese paquete. Esa es toda la promesa. Lo demás son consecuencias.
+
+\section{Los tres verbos y el cuarto que no se dice}
+
+\begin{lstlisting}[language=R]
+f <- future(expr)     # construir: captura AST + globals; puede arrancar la eval
+r <- resolved(f)      # sondeo: NUNCA bloquea (salvo el caso lazy no lanzado)
+v <- value(f)         # blocking: value() -> result(f)$value + relay de condiciones
+\end{lstlisting}
+
+El cuarto verbo es \texttt{result(f)}, y pertenece a la API de backend, no a la
+pública. Devuelve un \texttt{FutureResult}: valor, \texttt{stdout}, condiciones,
+timestamps, RNG. \texttt{value()} es una fina capa encima. Un backend que
+implemente mal \texttt{result()} puede parecer que funciona hasta que aparece
+un \texttt{warning}, un \texttt{message} o un error anidado.
+
+\apunte[Letra impresa]{La spec dice que \texttt{launchFuture()}, \texttt{resolved()} y \texttt{result()} ``aceptan \texttt{...}, actualmente no usados''. Ese \texttt{...} es donde el futuro se reserve el derecho a pasarle cosas nuevas sin romper tu backend. Dejaloen la firma.}
+
+\section{Lo que \texttt{plan()} hace de verdad}
+
+La función que le pasás a \texttt{plan()} no es el backend. Es un
+\emph{placeholder}: un objeto con clase \texttt{"future"} que lleva pegada una
+fábrica.
+
+\begin{lstlisting}[language=R]
+goblin <- function(..., workers = parallelly::availableCores(),
+                   memory = NULL, cpu = NULL) {
+  stop("INTERNAL ERROR: future.goblin::goblin() must never be called")
+}
+class(goblin) <- c("goblin", "multiprocess", "future", "function")
+attr(goblin, "init")      <- TRUE
+attr(goblin, "tweakable") <- c("workers", "memory", "cpu")
+attr(goblin, "factory")   <- GoblinFutureBackend
+\end{lstlisting}
+
+\texttt{makeFutureBackend(evaluator)} es el que traduce ese placeholder en un
+objeto vivo. Su lógica, reducida a lo esencial:
+
+\begin{lstlisting}[language=R]
+factory <- attr(evaluator, "factory")
+args <- attr(evaluator, "tweaks"); if (is.null(args)) args <- list()
+
+args2 <- formals(evaluator)      # OJO: los formals del placeholder
+args2$`...` <- NULL; args2$lazy <- NULL
+for (name in names(args2)) args[[name]] <- args2[[name]]
+
+envir <- new.env(parent = environment(factory))
+for (name in names(args)) envir[[name]] <- args[[name]]
+
+backend <- do.call(factory, args = args, envir = envir)
+attr(backend, "factory") <- factory       # para tweak() y para el worker
+\end{lstlisting}
+
+\trampa{Si \texttt{memory=} está en la firma del placeholder pero no en la del factory, \texttt{do.call} te va a tirar ``unused argument''. Y si está en el factory pero no en el placeholder, \texttt{tweak(goblin, memory=...)} no sabe que existe. Los dos deben coincidir; \texttt{attr(tweakable)} es la pista que lee \texttt{tweak()}.}
+
+\fuente{R/backend\_api-01-FutureBackend-class.R: `makeFutureBackend()` — el mismo patrón usan \texttt{future.callr} y \texttt{future.batchtools}.}
+
+El resultado se memoiza en \texttt{attr(evaluator, "backend")}: por eso
+\texttt{plan(goblin, workers=4)} no levanta cuatro goblins al crear cuatro
+futures. Levanta uno, una vez.
+
+\section{El objeto de clase ``future'' y el de clase ``Future''}
+
+No confundir. El primero es la función placeholder (una closure con atributos).
+El segundo es el future ya creado: un \texttt{ENVSXP} con atributo
+\texttt{class = c("GoblinFuture", "Future", ...)}. El vector de clases lo pone
+el backend en \texttt{backend[["futureClasses"]]}, y \texttt{run()} se lo
+asigna al futuro al lanzarlo.
+
+\apunte[Detalle]{El \texttt{Future} es un entorno, no una lista. \texttt{f\$expr} es acceso directo al \texttt{ENVSXP} y no copia el AST. Cuando el worker reconstruye el future desde RDS, lo que recibe es una copia fresca: nunca compartís memoria con el driver, ni siquiera con \texttt{fork()}.}
+
+\section{Cómo se registra un generic privado}
+
+Varios generics que necesitás (\texttt{evalFuture}, \texttt{getFutureData},
+\texttt{FutureRegistry}, \texttt{waitForWorker}, \texttt{assertOwner},
+\texttt{signalEarly}) viven en el namespace de \texttt{future} pero no se
+exportan. El patrón probado es importarlos por referencia en \texttt{.onLoad()},
+no copiarlos:
+
+\begin{lstlisting}[language=R]
+import_future <- function(name, mode = "function", default = NULL) {
+  ns <- asNamespace("future")
+  if (exists(name, envir = ns, mode = mode, inherits = FALSE))
+    get(name, envir = ns, mode = mode)
+  else default
+}
+evalFuture <- getFutureData <- NULL
+FutureRegistry <- NULL
+.onLoad <- function(libname, pkgname) {
+  evalFuture    <<- import_future("evalFuture")
+  getFutureData <<- import_future("getFutureData")
+  FutureRegistry <<- import_future("FutureRegistry", mode = "environment")
+  registerS3method("getFutureBackendConfigs", "GoblinFuture",
+                   getFutureBackendConfigs.GoblinFuture)
+}
+\end{lstlisting}
+
+\trampa{\texttt{FutureRegistry} es un entorno con estado en el namespace de \texttt{future}. Si lo importás con \texttt{get()} en tiempo de carga y lo guardás en una variable normal, obtenés una referencia al mismo entorno — bien. Si lo copiás con \texttt{as.list()} o lo reconstruís, tu backend y \texttt{future} ven dos inventarios distintos y \texttt{stopWorkers()} empieza a perder futures.}
+
+\chapter{Necesito que la expresión llegue al worker}
+
+Acá se define el contrato de datos del backend. Si esto sale mal, el worker
+evalúa otra cosa, o no evalúa nada, y el error aparece lejos del lugar donde
+se originó.
+
+\section{De la expresión al AST}
+
+\texttt{future()} recibe \texttt{expr} y hace \texttt{substitute(expr)} antes
+de evaluar nada. Lo que queda guardado en \texttt{f\$expr} es un
+\texttt{LANGSXP}: el árbol de sintaxis, no el valor.
+
+\apunte[SEXP]{Un \texttt{LANGSXP} es un nodo de lenguaje: CAR apunta al operador o función, CDR a la lista de argumentos. Es lo que \texttt{quote()} te devuelve. Cuando hacés \texttt{f\$expr}, estás mirando ese nodo. Los nombres de variables dentro son \texttt{SYMSXP}; los bloques \texttt{\{ ... \}} también son calls.}
+
+Los símbolos libres del AST se buscan con \texttt{codetools::findGlobals} a
+través de \texttt{globals::globalsOf()}. El resultado es una lista nombrada:
+un \texttt{VECSXP} cuyo atributo \texttt{names} es un \texttt{STRSXP}. Cada
+elemento es el valor del global, capturado \emph{en el momento de crear el
+future}.
+
+\begin{lstlisting}[language=R]
+gp <- getGlobalsAndPackages(expr, envir = envir, tweak = tweakExpression,
+                            globals = globals, persistent = ...,
+                            onReference = onReference, maxSize = +Inf)
+globals  <- gp[["globals"]]
+expr     <- gp[["expr"]]
+packages <- c(gp[["packages"]], packages)
+attr(globals, "already-done") <- TRUE
+\end{lstlisting}
+
+\trampa{El atributo \texttt{already-done} evita que la segunda pasada vuelva a escanear el AST y encuentre variables que \texttt{tweakExpression} ya reescribió. Si tu backend construye el futuro a mano y te olvidás de este atributo, los globals se duplican o se pierden.}
+
+\section{Los SEXPTYPEs que importan}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llp{6.7cm}}
+\toprule
+Tipo & R & Papel en el pipeline \\
+\midrule
+\texttt{LANGSXP} & call & AST de \texttt{expr}; lo que viaja al worker \\
+\texttt{SYMSXP} & símbolo & nombres libres detectados por \texttt{codetools} \\
+\texttt{PROMSXP} & promise & argumento no evaluado; puede esconder globals \\
+\texttt{ENVSXP} & entorno & el \texttt{Future}, el \texttt{FutureBackend}, globalenv \\
+\texttt{VECSXP} & list & \texttt{globals}, \texttt{core}, \texttt{context}, \texttt{FutureResult} \\
+\texttt{STRSXP}/\texttt{CHARSXP} & character & nombres, clases, opciones \\
+\texttt{CLOSXP} & closure & función exportada como global \\
+\texttt{EXTPTRSXP} & external pointer & \textbf{no cruza RDS}: conexiones, handle C \\
+\texttt{WEAKREFSXP} & weak ref & \textbf{no cruza RDS} \\
+\bottomrule
+\end{tabular}
+\caption{Tipos que aparecen en el camino expression$\to$resultado.}
+\end{table}
+
+\fuente{future/R/backend\_api-Future-class.R: `Future()` y `getFutureData()`. El escaneo real está en el paquete \texttt{globals}.}
+
+\apunte[Promesas]{Un \texttt{PROMSXP} tiene tres campos: valor, expresión y entorno. Si el valor todavía no fue forzado, la expresión se evalúa dentro del worker \emph{con el entorno que venía adjunto}. Por eso \texttt{future} fuerza los globals al crear el futuro: para que el worker no dependa de un entorno que ya no existe.}
+
+\section{El paquete que cruza el límite}
+
+\texttt{getFutureData(f, mc.cores = 1L)} produce exactamente tres listas:
+
+\begin{lstlisting}[language=R]
+data <- list(
+  core    = getFutureCore(future, ...),      # expr, globals, packages, seed, ...
+  capture = getFutureCapture(future, ...),   # stdout, conditionClasses, handlers
+  context = getFutureContext(future, mc.cores = args[["mc.cores"]], ...)
+)
+configs <- getFutureBackendConfigs(future)   # inyecciones del backend
+for (name in names(configs)) {
+  current <- data[[name]]
+  for (key in names(configs[[name]])) current[[key]] <- configs[[name]][[key]]
+  data[[name]] <- current
+}
+\end{lstlisting}
+
+\trampa{\texttt{mc.cores = 1L} no es cosmético. Le dice al context que el worker debe ver un solo core. Sin eso, una librería que usa \texttt{availableCores()} dentro del future puede abrir $N$ procesos por worker y el plan de 4 workers se transforma en $4N$.}
+
+\section{Serialización: lo que no se dice en la doc}
+
+El transporte es R serialization (RDS). En R $\geq 3.5$ el formato es versión 3;
+el stream arranca con una cabecera binaria que codifica versión, versión de R
+escritora y tamaño mínimo de lector. Después viene una tabla de referencias:
+los objetos repetidos se escriben una sola vez y se referencian por índice.
+Por eso un entorno compartido por dos globals \emph{puede} sobrevivir al viaje
+como el mismo objeto dentro del worker — pero no es el mismo objeto del driver.
+
+\apunte[Consecuencia]{La tabla de referencias es la razón por la que \texttt{serialize()} preserva identidad dentro de un stream, y también la razón por la que dos \texttt{saveRDS()} separados NO comparten nada. Si tu worker necesita dos archivos, mandá uno solo con todo adentro.}
+
+Lo que no cruza bien:
+
+\begin{itemize}
+  \item \texttt{EXTPTRSXP}: conexiones, dispositivos, handle de base de datos, punteros C/CUDA.
+  \item Entornos con referencias circulares o con un closure que captura el globalenv entero.
+  \item Objetos grandes: \texttt{future.globals.maxSize} y \texttt{backend[["maxSizeOfObjects"]]} existen para esto.
+  \item ALTREP y objetos con estado nativo (Gurobi, timber, etc.): se materializan o se rompen.
+\end{itemize}
+
+\texttt{assert\_no\_references()} y \texttt{assert\_no\_references(globals,
+action="string")} son los que producen el diagnóstico post-mortem de
+\texttt{future.callr}. El paquete \texttt{marshal} es la salida de emergencia.
+
+\trampa{Un mismatch de versión de R entre driver y worker no da un error lindo: da \texttt{error reading from connection} al deserializar. Si tu backend corre en una máquina con varias R versiones, fijá \texttt{rscript} absoluto y verificá \texttt{R.version()} al arrancar la sesión.}
+
+\chapter{Necesito que el worker sepa quién es}
+
+El worker no es ``un R cualquiera''. Tiene que parecerse al driver en todo lo
+que el código pueda notar, y diferir de él exactamente en lo que el código no
+debe notar.
+
+\section{El intérprete: por qué siempre es otro proceso}
+
+R no tiene threads de usuario. Hay un \texttt{eval(SEXP, rho)} central, un
+\texttt{R\_GlobalEnv}, una pila de \texttt{R\_GlobalContext} que dice en qué
+\texttt{tryCatch}, bucle o llamada estamos, y una bandera
+\texttt{R\_PendingInterrupt}. No hay forma de ``pausar'' un \texttt{eval} y
+seguir con otro en el mismo intérprete. Por eso los backends son procesos:
+
+\begin{description}
+  \item[multicore] \texttt{fork()}: copia por escritura (copy-on-write), comparte el estado del momento del fork, no funciona con GUI ni Windows.
+  \item[multisession/cluster] PSOCK: socket TCP, cada worker es un Rscript con un event loop.
+  \item[callr] \texttt{processx}: proceso efímero, resultado por archivo RDS interno.
+  \item[goblin] \texttt{summon}: proceso efímero dentro de un cgroup, resultado por archivo RDS nuestro.
+\end{description}
+
+\apunte[Copy-on-write]{En \texttt{fork()}, el worker hereda el globalenv del driver ``gratis''. En PSOCK o en goblin no: hay que mandar los globals por RDS. Esa diferencia explica por qué \texttt{multicore} es rápido y por qué los otros backends son más honestos sobre qué se exporta.}
+
+\section{Qué resetea el context}
+
+\texttt{getFutureContext()} no es relleno. Construye:
+
+\begin{lstlisting}[language=R]
+context <- list(
+  uuid            = future[["uuid"]],
+  threads         = NA_integer_,
+  strategiesR     = plan("tail"),        # plan para futures ANIDADOS
+  backendPackages = backendPackages,     # namespaces que el worker debe cargar
+  forwardOptions  = forwardOptions,      # future.* , width , mc.cores
+  reset           = future[["reset"]],   # globalenv, rng, options, envvars,
+                                         # pwd, plan, threads
+  local           = local
+)
+\end{lstlisting}
+
+Cada entrada de \texttt{reset} es una promesa de limpieza:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lp{10.5cm}}
+\toprule
+Entrada & Qué se limpia en el worker \\
+\midrule
+\texttt{globalenv} & variables que el future creó durante la evaluación \\
+\texttt{rng} & \texttt{.Random.seed}: se restaura al estado previo \\
+\texttt{options} & \texttt{options()} modificadas por el código del future \\
+\texttt{envvars} & variables de entorno \texttt{Sys.setenv()} \\
+\texttt{pwd} & directorio de trabajo \\
+\texttt{plan} & el plan anidado vuelve al que estaba \\
+\texttt{threads} & cantidad de hilos nativos (BLAS, etc.) \\
+\bottomrule
+\end{tabular}
+\caption{Las siete dimensiones del estado que un future no debe filtrar.}
+\end{table}
+
+\trampa{\texttt{strategiesR = plan("tail")} es la defensa contra paralelismo recursivo. Si tu backend ignora esto y el worker corre \texttt{plan(multisession)} con todos los cores, un plan de 4 futures se convierte en 4 $\times$ 8 procesos. La doc lo llama ``built-in protection''; en la práctica es la única cosa que evita que te quedes sin memoria.}
+
+\fuente{R/backend\_api-Future-class.R: `getFutureContext()`. En \texttt{backend\_api-11.ClusterFutureBackend-class.R}, `.makeCluster()` desactiva \texttt{R\_FUTURE\_PLAN} antes de llamar a \texttt{makeClusterPSOCK()} por el mismo motivo.}
+
+\chapter{Necesito el resultado de vuelta}
+
+\section{Qué produce el worker}
+
+El worker hace exactamente esto, y nada más:
+
+\begin{lstlisting}[language=R]
+# worker.R  (correcto, ilustrativo)
+args <- commandArgs(trailingOnly = TRUE)
+data <- readRDS(args[[1]])          # list(core, capture, context)
+out  <- args[[2]]
+
+result <- future:::evalFuture(data)
+
+tmp <- paste0(out, ".tmp")
+saveRDS(result, tmp)
+file.rename(tmp, out)               # ATOMICO: el driver nunca ve un RDS a medias
+
+status <- sprintf('{"kind":"future","pid":%d}', Sys.getpid())
+writeLines(status, file.path(Sys.getenv("GOBLIN_WORKDIR"), "status.json"))
+\end{lstlisting}
+
+\trampa{El \texttt{file.rename()} es la parte que la gente se salta. Si escribís directo a \texttt{result.rds}, el driver puede ver el archivo cuando todavía tiene 3 bytes y \texttt{readRDS()} falla con un error críptico. Rename dentro del mismo filesystem es atómico; \texttt{saveRDS} directo no lo es.}
+
+\texttt{evalFuture()} recibe ese \texttt{data} con tres bloques (core, capture,
+context) y devuelve un \texttt{FutureResult}. Internamente instala handlers de
+condiciones, captura \texttt{stdout}, configura el RNG, fuerza los globals,
+evalúa \texttt{expr} y, incluso cuando falla, construye un \texttt{FutureResult}
+con \texttt{conditions} y metadatos:
+
+\begin{lstlisting}[language=R]
+onEvalErrorOrInterrupt <- function(ex) {
+  seed <- globalenv()[[".Random.seed"]]
+  FutureResult(
+    conditions = ...future.conditions,
+    rng        = !identical(seed, ...future.rng),
+    seed       = seed, uuid = uuid,
+    started    = ...future.startTime
+  )
+}
+\end{lstlisting}
+
+\section{El esquema de \texttt{FutureResult}}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llp{7.4cm}}
+\toprule
+Campo & Tipo & Sentido \\
+\midrule
+\texttt{value} & cualquier SEXP & valor de \texttt{expr}, o \texttt{NULL} si falló \\
+\texttt{visible} & logical & si el valor era visible (\texttt{withVisible}) \\
+\texttt{stdout} & character & salida capturada, relayed por \texttt{value()} \\
+\texttt{conditions} & list & warnings/messages/errores con metadata \\
+\texttt{rng} & logical & si \texttt{.Random.seed} cambió en el worker \\
+\texttt{uuid}, \texttt{session\_uuid} & character & anti-mezcla de resultados \\
+\texttt{started}, \texttt{finished} & POSIXct & timestamps \\
+\texttt{r\_info}, \texttt{version} & list/character & R que evaluó, formato \\
+\bottomrule
+\end{tabular}
+\caption{Campos que tu backend debe preservar intactos.}
+\end{table}
+
+\apunte[Inestable]{La propia doc dice: ``FutureResult structure is under development and may change at anytime''. Por eso nunca lo construyas a mano: dejá que \texttt{evalFuture()} lo produzca y vos limitate a serializarlo/deserializarlo. Si agregás campos, ponelos en \texttt{...} con nombre.}
+
+\texttt{assertFutureResult()} compara \texttt{result\$uuid} con
+\texttt{future\$uuid}. Es la defensa contra un bug clásico: dos futures que
+terminan al mismo tiempo y el driver lee el archivo del otro. Si tu esquema de
+archivos no incluye el uuid, agregalo.
+
+\section{Los tres invariantes de \texttt{resolved} y \texttt{result}}
+
+\begin{enumerate}
+  \item \texttt{resolved()} es no bloqueante; la única excepción es un future en estado \texttt{"created"}, donde debe llamar a \texttt{run(f)}.
+  \item Una vez que \texttt{resolved()} devolvió \texttt{TRUE}, debe seguir devolviendo \texttt{TRUE} para siempre.
+  \item \texttt{result()} es idempotente: si ya hay resultado cacheado, lo devuelve (o relanza el error cacheado). Si no, bloquea.
+\end{enumerate}
+
+\fuente{Spec v0.1.9-9000, sección ``Requirements for the backend Future API''. \texttt{future.tests} tiene casos específicos para cada una.}
+
+El patrón de espera de \texttt{future.callr} es el que conviene copiar: backoff
+geométrico $\delta\cdot\alpha^{i-1}$ con $\delta=0.01$, $\alpha=1.01$ y
+timeout \texttt{future.wait.timeout} (30 días por defecto).
+
+\begin{lstlisting}[language=R]
+t_timeout <- Sys.time() + timeout
+ii <- 1L
+while (process$is_alive()) {
+  if (Sys.time() > t_timeout) break
+  process$wait(timeout = delta * alpha^(ii - 1))
+  ii <- ii + 1L
+}
+if (process$is_alive()) stop(FutureError("AsyncNotReadyError: ..."))
+result <- process$get_result()   # con reintentos: el FS puede estar desfasado
+\end{lstlisting}
+
+\trampa{\texttt{process\$get\_result()} se reintenta 4 veces con 0.1s de pausa en \texttt{callr}. No es paranoia: en R-devel se vio que el archivo de resultado todavía no era visible justo después de que el proceso muriera. Si tu backend usa NFS o un filesystem con cache, aumentá los reintentos.}
+
+\chapter{Necesito no romper el RNG ni perder condiciones}
+
+\section{RNG: la regla y el truco}
+
+La spec lo dice seco: \texttt{launchFuture()}, \texttt{resolved()} y
+\texttt{result()} \emph{no deben actualizar el RNG state}. La razón es que el
+driver usa L'Ecuyer--CMRG y reparte streams independientes a cada future
+(\texttt{parallel::nextRNGStream}). Si tu backend llama a algo que toca
+\texttt{.Random.seed}, los streams se desalinmean y la reproducible seam --
+peor: el error aparece en un test de otro paquete.
+
+\truco{Envolvé todo spawn con \texttt{with\_stealth\_rng(\{ ... \})}. \texttt{future.callr} lo importa porque \texttt{processx < 3.8.6} llamaba a \texttt{get\_id()} y tocaba el RNG sin avisar. Es un parche en el lugar correcto: alrededor de la única llamada que podrías culpabilizar.}
+
+\begin{lstlisting}[language=R]
+with_stealth_rng({
+  future[["process"]] <- callr::r_bg(func, args = r_bg_args, ...)
+})
+\end{lstlisting}
+
+\apunte[Fuente]{El generador L'Ecuyer--CMRG produce streams con periodo $\approx 2^{191}$. Cada future recibe un stream hijo derivado de la semilla del driver. \texttt{future(..., seed=)} fija la raíz; \texttt{seed=TRUE} avanza el RNG del driver una vez. Nada de eso debe pasar dentro de los métodos del backend.}
+
+\section{Condiciones: el protocolo invisible}
+
+Durante \texttt{evalFuture()}, un \texttt{withCallingHandlers} intercepta
+\texttt{message}, \texttt{warning}, \texttt{error} y las clases de
+\texttt{future.relay.immediate}. Las condiciones ``inmediatas'' se escriben a
+archivos con \texttt{fileImmediateConditionHandler}; el driver las lee en
+\texttt{resolved()} y las reenvía con \texttt{signalEarly()}. Así
+\texttt{progressr} puede mostrar una barra de progreso mientras el future
+sigue corriendo.
+
+\trampa{Capturar \texttt{stderr} del proceso es un error en \texttt{callr}: \texttt{process\$is\_alive()} queda siempre en \texttt{TRUE} y \texttt{await()} nunca termina. Por eso el backend descarta \texttt{stderr = NULL} y deja que las condiciones viajen por el canal propio de R. No ``mejores'' esto capturando más.}
+
+\fuente{future/R/utils-immediateCondition.R, R/protected\_api-signalConditions.R; \texttt{future.callr} registra el handler vía \texttt{getFutureBackendConfigs.CallrFuture}.}
+
+\chapter{Necesito concurrencia, cancelación y limpieza}
+
+\section{El semáforo}
+
+Un backend con $N$ workers no puede lanzar $N+1$ procesos. El patrón es:
+
+\begin{lstlisting}[language=R]
+waitForWorker(backend, workers = backend[["workers"]],
+              registry = FutureRegistry)     # BLOQUEA hasta que haya slot
+FutureRegistry(reg, action = "add", future = future, earlySignal = FALSE)
+# ... launch ...
+FutureRegistry(reg, action = "remove", future = future)   # al resolver
+\end{lstlisting}
+
+\texttt{nbrOfFreeWorkers()} se calcula como
+\texttt{workers - length(FutureRegistry(reg, action="list"))}. Si tu backend
+usa un goblin con varios steps, el registry sigue siendo necesario: es la
+memoria de \texttt{future} sobre qué futures están vivos, y \texttt{print()} y
+\texttt{stopWorkers()} lo consultan.
+
+\apunte[Detalle]{Los \texttt{workers} de \texttt{plan(goblin, workers=N)} son el techo de futures concurrentes \emph{del backend}, no el \texttt{--workers} de \texttt{summon}. Este último controla cuántos procesos hijo tiene un step. Mezclarlos es el error más común al mapear goblin$\leftrightarrow$future.}
+
+\section{Cancelar es matar el subárbol}
+
+\texttt{cancel(f)} y \texttt{interruptFuture()} no pueden limitarse a mandar
+una señal al líder. En R, un worker puede tener hijos (BLAS, shell hooks,
+\texttt{parallel} interno). \texttt{future.callr} hace
+\texttt{tools::pskill(pid)} y marca \texttt{state = "interrupted"}.
+
+Acá está el punto donde goblin deja de ser un detalle y se vuelve la
+implementación correcta: \texttt{cgroup.kill} del subárbol, más \texttt{gguard}
+con el pipe de liveness, dan una garantía que \texttt{pskill} no puede dar.
+
+\begin{lstlisting}[language=R]
+interruptFuture.GoblinFutureBackend <- function(backend, future, ...) {
+  if (!backend[["interrupts"]]) return(future)
+  goblin_call(future[["goblin"]]$socket,
+              list(type = "kill"))      # el actor aplica cgroup.kill
+  future[["state"]] <- "interrupted"
+  future
+}
+stopWorkers.GoblinFutureBackend <- function(backend, interrupt = TRUE, ...) {
+  fs <- FutureRegistry(backend[["reg"]], action = "list")
+  for (f in fs) cancel(f, interrupt = interrupt)
+  FutureRegistry(backend[["reg"]], action = "reset")
+  close_session(backend)                # EOF del pipe -> on_orphan
+  backend
+}
+\end{lstlisting}
+
+\trampa{Después de matar un proceso, \texttt{callr} cierra explícitamente las conexiones \texttt{input/output/error/poll} del \texttt{processx}. Es por el error de sistema 24 (demasiados file descriptors abiertos). Un backend con cientos de futures va a tropezar con esto si no cierra sus propios handles.}
+
+\fuente{R/callr: `close\_process\_connections()`; goblin: `pkg/gutils/spawn.go` (gguard + pipe), `pkg/verbs` (kill).}
+
+\chapter{Necesito que pase \texttt{future.tests} (y que no se rompa mañana)}
+
+\section{El árbitro}
+
+\begin{lstlisting}[language=R]
+results <- future.tests::check(plan = "future.goblin::goblin")
+exit_code <- attr(results, "exit_code")
+if (exit_code != 0L) stop("backend no conforme")
+\end{lstlisting}
+
+También desde afuera de R:
+
+\begin{lstlisting}[language=sh]
+Rscript -e future.tests::check --test-plan="future.goblin::goblin"
+\end{lstlisting}
+
+\apunte[Letra impresa]{La spec dice que un backend 100\% conforme garantiza que el código se comporta igual que en \texttt{sequential}. Eso es cierto \emph{dentro de la superficie que el test cubre}: globals, RNG, condiciones, anidamiento, interrupciones. No cubre tu protocolo de transporte, ni tu limpieza de cgroups, ni tu manejo de OOM.}
+
+\section{Lo que tenés que agregar igual}
+
+\begin{enumerate}
+  \item Test de resultado atómico: matar el worker entre \texttt{saveRDS} y \texttt{rename}.
+  \item Test de OOM: limitar memoria, forzar \texttt{oom\_kill}, verificar que \texttt{result()} tire \texttt{FutureInterruptError} y no un error de parseo de RDS.
+  \item Test de concurrencia: $N+1$ futures con $N$ workers; el número $(N+1)$ debe esperar.
+  \item Test de uuid: dos futures simultáneos no deben intercambiar resultados.
+  \item Test de RNG: \texttt{set.seed(1)} + dos futures deben dar la misma secuencia que \texttt{sequential}.
+  \item Test de limpieza: después de \texttt{plan(sequential)}, no queda ningún cgroup ni manifiesto.
+\end{enumerate}
+
+\trampa{La spec v0.1.9-9000 advierte que desde \texttt{future} 1.40.0 (2025-04-10) la API de backends está en migración. Apuntá a la API nueva, pero mantené el patrón de imports privados con fallback: \texttt{future.callr} usa \texttt{import\_future("waitForWorker", default = waitForWorker)} exactamente por esto.}
+
+\chapter{Necesito meter goblin}
+
+La unidad es el \emph{script}. Un goblin por script R; cada \texttt{future()}
+es un \texttt{step-N} de ese goblin, con sus propios \texttt{Terms},
+\texttt{Rules} y \texttt{Labels}. El actor de goblin ya soporta varios steps
+concurrentes: \texttt{actor.go} crea \texttt{step-N}, aplica límites y compila
+reglas por cada \texttt{submit}. No hace falta un pool nuevo.
+
+\section{Los esquemas exactos}
+
+\subsection*{Evento NDJSON (mutaciones)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llp{7.6cm}}
+\toprule
+Campo & Tipo & Uso desde el backend \\
+\midrule
+\texttt{type} & string & \texttt{submit}, \texttt{pause}, \texttt{resume}, \texttt{kill}, \texttt{list} \\
+\texttt{step} & string & id del step (sanitizar el uuid) \\
+\texttt{cmd} & array & \texttt{c(Rscript, worker.R, data.rds, result.rds)} \\
+\texttt{terms} & object & \texttt{memory\_mb}, \texttt{cpu\_cores}, \texttt{workers} \\
+\texttt{labels} & object & llegan como \texttt{GOBLIN\_LABEL\_*} a los hooks \\
+\texttt{rules} & array & \texttt{RuleSpec} JSON por step \\
+\texttt{on\_complete}/\texttt{on\_fail} & string & hooks \texttt{sh -c} \\
+\texttt{leftover\_seconds} & integer & gracia de \texttt{on\_leftover} por step (0 = default) \\
+\bottomrule
+\end{tabular}
+\caption{El contrato de \texttt{gutils.Event}; las consultas no van por acá, leen cgroupfs.}
+\end{table}
+
+\apunte[Novedad]{El timeout fijo de 5 min de \texttt{summon} desapareció:
+\texttt{WaitClosed} espera sin límite salvo \texttt{GOBLIN\_STEP\_TIMEOUT}
+(o \texttt{--timeout}), y \texttt{Close()} mata el goblin tras 15 s si
+\texttt{on\_orphan=keep} se queda con pasos vivos. Los hooks tienen 30 s de
+techo y \texttt{notifications.jsonl} se rota a \texttt{.1}.}
+
+\subsection*{RuleSpec (lo que compila \texttt{contract.CompileAll})}
+
+\begin{lstlisting}
+{
+  "kind": "abort_when",              // fail_when | abort_when | notify_when
+  "name": "cuda-oom",
+  "fact": "text",                    // text | oom | failed_count | time | mem_over
+  "value": "CUDA out of memory",
+  "channel": "email",                // solo notify_when
+  "data": "log"                      // "log" = stderr_tail del step
+}
+\end{lstlisting}
+
+\trampa{Para expresiones compuestas (\texttt{abort\_when \{and ...\}}) el campo \texttt{expr} lleva el AST completo. No lo reescribas en R: agregá \texttt{gash --rule-json '...'} que reutilice \texttt{gash.ParseRule()} y devuelva el JSON listo. Es un helper de 20 líneas y evita dos implementaciones de la misma DSL.}
+
+\apunte[Fuente]{goblin: \texttt{pkg/contract/spec.go:12} (RuleSpec), \texttt{:67} (CompileAll), \texttt{pkg/gutils/actor.go:399} (submit). El helper propuesto se apoya en \texttt{pkg/gash/parse.go:375 ParseRule()}.}
+
+\section{Pseudocódigo anotado del backend}
+
+\subsection*{\texttt{launchFuture}}
+
+\begin{lstlisting}[language=R]
+launchFuture.GoblinFutureBackend <- function(backend, future, ...) {
+  assertOwner(future)                                   # mismo proceso dueño
+  if (future[["state"]] != "created") stop(FutureError("ya lanzado", future))
+
+  data <- getFutureData(future, mc.cores = 1L)          # core/capture/context
+  meta <- future[["goblin"]] %||% list()                # metadatos de goblin_future()
+
+  dir <- tempfile("goblin-future-"); dir.create(dir, mode = "0700")
+  din <- file.path(dir, "data.rds"); dout <- file.path(dir, "result.rds")
+  saveRDS(data, din)
+
+  cmd <- c(backend$rscript, backend$worker, din, dout)
+  step <- paste0("future-", gsub("[^A-Za-z0-9_-]", "", future[["uuid"]]))
+
+  ev <- list(type = "submit", step = step, cmd = cmd,
+             terms = list(memory_mb = meta$memory %||% backend$memory,
+                          cpu_cores = meta$cpu    %||% backend$cpu,
+                          workers   = 1L),              # 1 R por future
+             labels = as.list(meta$labels),
+             rules  = to_rules(meta$rules))
+
+  resp <- with_stealth_rng(goblin_call(backend$socket, ev))
+  if (resp$type == "error") stop(FutureError(resp$error, future = future))
+
+  future[["backend"]] <- backend
+  future[["goblin"]]  <- list(dir = dir, result = dout,
+                              step = resp$step, socket = backend$socket)
+  future[["state"]]   <- "running"
+  invisible(future)
+}
+\end{lstlisting}
+
+\apunte[Truco]{El \texttt{step} derivado del \texttt{uuid} hace que el nombre sea estable y único. Los ids de goblin no aceptan \texttt{/} ni \texttt{.}; por eso el \texttt{gsub}. Sin esto, dos futures con uuid con punto te van a dar ``el paso ya existe''.}
+
+\subsection*{\texttt{resolved} y \texttt{result}}
+
+\begin{lstlisting}[language=R]
+resolved.GoblinFuture <- function(x, ...) {
+  if (x[["state"]] == "created") { run(x); return(FALSE) }
+  g <- x[["goblin"]]
+  if (file.exists(g$result)) return(TRUE)                 # camino normal
+  st <- goblin_call(g$socket, list(type = "list"))       # sondeo del actor
+  info <- Filter(function(s) identical(s$id, g$step), st$steps)
+  if (length(info) && info[[1]]$state == "closed") return(TRUE)  # murio sin RDS
+  FALSE
+}
+
+result.GoblinFuture <- function(future, ...) {
+  r <- future[["result"]]
+  if (!is.null(r)) { if (inherits(r, "FutureError")) stop(r); return(r) }
+  if (future[["state"]] == "created") future <- run(future)
+
+  g <- future[["goblin"]]; t0 <- Sys.time() + future[["backend"]]$timeout
+  while (!file.exists(g$result) && Sys.time() < t0)
+    Sys.sleep(future[["backend"]]$delta)
+
+  if (!file.exists(g$result)) {
+    ex <- FutureInterruptError("goblin step murio sin resultado (OOM/kill)",
+                               future = future)
+    future[["result"]] <- ex; future[["state"]] <- "interrupted"
+    stop(ex)
+  }
+  result <- readRDS(g$result)                             # ya es FutureResult
+  FutureRegistry(future[["backend"]][["reg"]], action = "remove", future = future)
+  unlink(g$dir, recursive = TRUE)
+  future[["result"]] <- result; future[["state"]] <- "finished"
+  result
+}
+\end{lstlisting}
+
+\trampa{\texttt{resolved()} devuelve \texttt{TRUE} cuando el step cerró sin resultado. Eso no es un éxito: es OOM o kill. \texttt{result()} es el que decide el error. Si hacés que \texttt{resolved()} devuelva \texttt{FALSE} para siempre en ese caso, \texttt{value()} se cuelga.}
+
+\section{Modos de falla: síntoma $\to$ causa $\to$ fix}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{p{3.2cm}p{4.3cm}p{5.7cm}}
+\toprule
+Síntoma & Causa & Fix \\
+\midrule
+\texttt{resolved()} nunca da \texttt{TRUE} & worker vivo, resultado no escrito & \texttt{file.rename} atómico en worker \\
+\texttt{readRDS} falla & archivo leído a medias & rename + reintentos como \texttt{callr} \\
+RNG distinto vs \texttt{sequential} & backend tocó \texttt{.Random.seed} & \texttt{with\_stealth\_rng} en el spawn \\
+\texttt{AsyncNotReadyError} & timeout alcanzado & subir \texttt{future.wait.timeout}, revisar cgroup \\
+\texttt{error reading from connection} & mismatch de versión R & fijar \texttt{rscript} absoluto \\
+condiciones no aparecen & no se registró handler & \texttt{getFutureBackendConfigs} + \texttt{signalEarly} \\
+\texttt{too many open files} & handles sin cerrar & cerrar sockets/handles al resolver \\
+goblins huérfanos & \texttt{--detach} sin \texttt{kill} & sesión adjunta o \texttt{on.exit(kill)} \\
+\texttt{el paso ya existe} & id con \texttt{.} o \texttt{/} & sanitizar uuid \\
+\texttt{el paso no cerró} & timeout heredado de 5 min & quitar \texttt{GOBLIN\_STEP\_TIMEOUT} o subirlo \\
+\texttt{hook cancelado tras 30s} & hook colgado & revisar el comando; mató el grupo completo \\
+paralelismo explosivo & se ignoró \texttt{strategiesR} & \texttt{mc.cores=1L}, respetar plan("tail") \\
+\texttt{unused argument memory} & firma factory$\neq$placeholder & alinear formals + \texttt{tweakable} \\
+OOM sin diagnóstico & no se leyó \texttt{failures.jsonl} & \texttt{status.json} + \texttt{memory.events} \\
+\bottomrule
+\end{tabular}
+\caption{La tabla que se consulta a las 3 a.m.}
+\end{table}
+
+\section{Lo que NO prometer}
+
+\begin{itemize}
+  \item No es un sandbox de red ni de montajes: es contención de nombres y recursos.
+  \item \texttt{pids.max} cuenta threads; un worker R con OpenBLAS necesita techo generoso.
+  \item Con \texttt{summon --detach} no hay pipe de liveness: el cleanup depende de que el driver envíe \texttt{kill}.
+  \item Las reglas de contract son por \emph{step} (por future), no por hilo dentro del worker.
+  \item La spec de \texttt{FutureResult} puede cambiar: no construirlo a mano.
+\end{itemize}
+
+\appendix
+
+\chapter{Mapa de fuentes}
+
+\begin{lstlisting}
+future/R/backend_api-01-FutureBackend-class.R   FutureBackend(), makeFutureBackend()
+future/R/backend_api-Future-class.R             Future(), run(), getFutureData(), getFutureContext()
+future/R/backend_api-evalFuture.R               evalFuture(), onEvalErrorOrInterrupt
+future/R/backend_api-FutureRegistry.R            inventario compartido
+future/R/backend_api-waitForWorker.R             semáforo de workers
+future/R/protected_api-FutureResult-class.R      FutureResult(), assertFutureResult()
+future/R/core_api-future.R                       future(), captura de expr
+future/R/utils-immediateCondition.R              condiciones inmediatas
+future.callr/R/CallrFutureBackend-class.R        implementación de referencia
+future.callr/R/001.import_future_functions.R     import_future(), with_stealth_rng
+goblin/pkg/contract/spec.go:12                   RuleSpec
+goblin/pkg/contract/spec.go:67                   CompileAll()
+goblin/pkg/gutils/gutils.go:71                   Event
+goblin/pkg/gutils/actor.go:399                   submit
+goblin/pkg/gutils/spawn.go:22                    SpawnInto (gguard + pipe)
+goblin/pkg/gash/parse.go:375                     ParseRule()
+goblin/cmd/summon/main.go:71                     flags de summon (--timeout)
+\end{lstlisting}
+
+\chapter{Endpoints del Futureverse (enlaces de color)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{p{5.0cm}p{8.3cm}}
+\toprule
+Endpoint & Para qué \\
+\midrule
+\href{https://future.futureverse.org/articles/future-6-future-api-backend-specification.html}{\texttt{backend spec}} & Los 5 componentes, invariantes de RNG, \texttt{resolved}/\texttt{result}. \\
+\href{https://future.futureverse.org/reference/FutureBackend-class.html}{\texttt{?FutureBackend}} & Generics \texttt{launchFuture}, \texttt{listFutures}, \texttt{stopWorkers}. \\
+\href{https://future.futureverse.org/reference/plan.html}{\texttt{?plan}} & Resolución de strategies, \texttt{tweak()}, \texttt{with(plan, local=TRUE)}. \\
+\href{https://future.futureverse.org/articles/future-3-topologies.html}{\texttt{topologies}} & \texttt{plan(list(...))}, anidamiento, \texttt{I()}. \\
+\href{https://future.futureverse.org/articles/future-2-output.html}{\texttt{output}} & Captura de \texttt{stdout} y relay de condiciones. \\
+\href{https://future.tests.futureverse.org/}{\texttt{future.tests}} & \texttt{check(plan=...)}: el árbitro de conformidad. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-01-FutureBackend-class.R}{\texttt{makeFutureBackend()}} & Cómo se construye el backend desde el placeholder. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-Future-class.R}{\texttt{getFutureData()}} & El paquete \texttt{core/capture/context}. \\
+\href{https://github.com/futureverse/future/blob/develop/R/backend_api-evalFuture.R}{\texttt{evalFuture()}} & Lo que corre DENTRO del worker. \\
+\href{https://github.com/futureverse/future.callr/blob/develop/R/CallrFutureBackend-class.R}{\texttt{future.callr}} & La implementación a copiar. \\
+\href{https://github.com/futureverse/future.batchtools}{\texttt{future.batchtools}} & ``submit + archivo de resultado''. \\
+\href{https://github.com/futureverse/parallelly/blob/develop/R/makeNodePSOCK.R}{\texttt{makeNodePSOCK()}} & Cómo se arma la command line de un worker. \\
+\href{https://github.com/futureverse/globals}{\texttt{globals}} & Detección y exportación de globals. \\
+\href{https://github.com/futureverse/marshal}{\texttt{marshal}} & Serialización de objetos no exportables. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\chapter{Glosario invertido}
+
+\begin{description}
+  \item[AST / LANGSXP] cap. 2: qué viaja al worker.
+  \item[contexto / \texttt{getFutureContext}] cap. 3: las siete dimensiones a resetear.
+  \item[\texttt{FutureResult}] cap. 4: esquema, uuid, inestabilidad.
+  \item[RNG / L'Ecuyer] cap. 5: streams, \texttt{with\_stealth\_rng}.
+  \item[condiciones inmediatas] cap. 5: archivos + \texttt{signalEarly}.
+  \item[registry / \texttt{waitForWorker}] cap. 6: semáforo y concurrencia.
+  \item[\texttt{cgroup.kill} / gguard] cap. 6: cancelación del subárbol.
+  \item[\texttt{future.tests}] cap. 7: conformidad y tests propios.
+  \item[\texttt{Event} / \texttt{RuleSpec}] cap. 8: el protocolo de goblin.
+  \item[\texttt{file.rename}] cap. 4: escritura atómica del resultado.
+\end{description}
+
+\end{document}
