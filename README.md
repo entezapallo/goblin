@@ -4,6 +4,17 @@
 
 `goblin` es un hard fork de [`rcarmo/go-busybox`](https://github.com/rcarmo/go-busybox) (MIT). El fork aporta el mecanismo (un `ash` POSIX probado, `/proc`, applets de señales); `goblin` aporta la política: qué significa cada estado, evento y señal en términos de un contrato.
 
+## Plataforma
+
+**`goblin` es Linux-only.** El daemon `goblin`, `summon`, `gg`, `gguard` y el
+TUI `orb` dependen de **cgroup v2** y de `/proc`; no hay soporte para macOS ni
+BSD. Requisito mínimo: `stat -fc %T /sys/fs/cgroup` debe devolver `cgroup2fs`
+con `cpu`, `memory` y `pids` delegados al usuario.
+
+Los applets sueltos de `grimoire` (`ash`, `awk`, `cat`, `grep`, `tr`, …) son
+POSIX y funcionan donde compilen con Go, pero **el subsistema de contratos no**:
+sin cgroupfs no hay límites, pausa, liveness ni observabilidad.
+
 ## Garantías
 
 1. **Dura:** si el goblin muere, mueren todos sus workers — sin huérfanos a nivel de SO. Lo da `gguard` con un pipe de liveness, no `Pdeathsig`.
@@ -50,9 +61,9 @@ orb                 # TUI: j/k, p/r/x, ?, q
 | `summon` | Crea el goblin, entrega el job y espera |
 | `goblin` | Daemon efímero del contrato (uno por script) |
 | `gguard` | Supervisor de liveness por worker |
-| `raven` | Emisor de notificaciones (`notifications.jsonl`) |
+| `raven` | Cola y despachador de notificaciones (`raven serve`); la entrega de red va por un fork interno podado de shoutrrr |
 | `orb` | TUI estilo `btm` para observar y actuar |
-| `grimoire` | Los applets del fork (multi-call) |
+| `grimoire` | Los applets del fork (multi-call), incluido `yq` embedded: procesador de formatos (yaml/json/toml/xml/csv/…) sobre `yqlib` para expresiones en los `.gsh` (sin lua) |
 
 También está `scripts/gg`, el superset de cgroups v2 (`discover`, `create`, `limit`, `freeze`, `kill`, `sweep`, …); `make install` lo instala como `gg`.
 
@@ -64,7 +75,6 @@ También está `scripts/gg`, el superset de cgroups v2 (`discover`, `create`, `l
 - [Lógica](docs/logica.md) — modelo mental, estados, garantías y decisiones.
 - [Tools](docs/tools.md) — los binarios y `gg` uno por uno.
 - [Using](docs/using.md) — casos de uso, observabilidad y troubleshooting.
-- [Migration](docs/MIGRATION.md) — bitácora del refactor desde go-busybox.
 
 ## Verificación
 

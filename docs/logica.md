@@ -114,14 +114,20 @@ al goblin, para que la política medie cada acción. Es el modelo híbrido.
 ## Decisiones arquitecturales
 
 - **Prepass sobre `ash`, no fork del parser:** los dos puntos de dispatch
-  (~1048 y ~2774) y la tabla `compoundStarters` son delicados; tocarlos
-  ponía en riesgo los 349/349 tests. `gash` parsea `grun…nurg` afuera y los
-  cuerpos corren en el `ash` real.
+  (~1048 y ~2774) y la tabla `compoundStarters` son delicados. El testsuite
+  diferencial de `ash` se corre contra los `.right` incluidos en el repo
+  (329 casos, 4 diferencias conocidas documentadas); `gash` parsea
+  `grun…nurg` afuera y los cuerpos corren en el `ash` real.
 - **Sin `warlock`:** no hay daemon persistente que posea el estado. El goblin
   es el daemon (nace con el script, muere con él). El estado son archivos:
   cgroupfs + manifiestos JSON.
 - **`raven` es una CLI, no un servicio:** escribe `notifications.jsonl`.
 - **Garantía dura por pipe, no por `Pdeathsig`:** ver arriba.
+- **Linux-only por diseño:** el backend de contención es cgroupfs (`cgroup.kill`,
+  `cgroup.freeze`, `cpu.max`, `memory.peak`) y el muestreo lee `/proc`. No hay
+  abstracción para BSD/macOS: empezar a soportarlos implicaría reemplazar el
+  mecanismo, no solo compilar con otros `GOOS`. Los applets sueltos de
+  `grimoire` sí son POSIX.
 
 ## Observabilidad
 

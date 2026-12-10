@@ -9,7 +9,15 @@ import (
 
 const sample = `name demo
 resources memory=2G cpu=1 workers=2
-notify email=a@b.c
+dir /tmp/gash-demo
+frompath mi-herramienta
+
+service mail {
+  bin:shoutrrr,
+  applet:smtp,
+  params{ url:$MAIL_URL, to:a@b.c, to:x@y.z }
+}
+
 on_orphan kill
 
 define align
@@ -23,7 +31,6 @@ let
   notify_when {gt time 30s}
   on_job_exit echo OK
   on_error echo FAIL
-  on_exit kill
   on_leftover term 5
 tel
 
@@ -41,6 +48,13 @@ func TestParse(t *testing.T) {
 	}
 	if s.Header.Name != "demo" || s.Header.MemoryMB != 2048 || s.Header.Orphan != "kill" {
 		t.Fatalf("header=%+v", s.Header)
+	}
+	if s.Header.Dir != "/tmp/gash-demo" || len(s.Header.FromPath) != 1 || s.Header.FromPath[0] != "mi-herramienta" {
+		t.Fatalf("path config=%+v %+v", s.Header.Dir, s.Header.FromPath)
+	}
+	if len(s.Header.Services) != 1 || s.Header.Services[0].Bin != "shoutrrr" ||
+		s.Header.Services[0].Applet != "smtp" || len(s.Header.Services[0].Params) != 3 {
+		t.Fatalf("services=%+v", s.Header.Services)
 	}
 	def := s.Defs["align"]
 	if def == nil {
@@ -100,5 +114,90 @@ func TestParseUnsupportedFails(t *testing.T) {
 	_, err := gash.Parse("define x\nlet\n  memroy=2G\ntel\n")
 	if err == nil {
 		t.Fatal("se esperaba error por directiva desconocida")
+	}
+}
+
+func TestParseRejectsUnterminatedBlocks(t *testing.T) {
+	for name, src := range map[string]string{
+		"define sin tel": "define x\nlet\n  cpu=1\n",
+		"grun sin nurg":  "define x\nlet\ntel\n\ngrun x\n  echo hola\n",
+	} {
+		if _, err := gash.Parse(src); err == nil {
+			t.Errorf("%s: se esperaba error", name)
+		}
+	}
+}
+
+func TestParseRejectsHeaderAfterBody(t *testing.T) {
+	src := "define x\nlet\ntel\n\ngrun x\n  echo hola\nnurg\n\nname tardio\n"
+	if _, err := gash.Parse(src); err == nil {
+		t.Fatal("header después del cuerpo aceptado")
+	}
+}
+
+func TestParseRejectsUnimplementedOnExit(t *testing.T) {
+	src := "define x\nlet\n  on_exit kill\ntel\n"
+	if _, err := gash.Parse(src); err == nil {
+		t.Fatal("on_exit debería rechazarse hasta estar implementado")
+	}
+}
+
+func TestParseMemorySubMB(t *testing.T) {
+	for _, spec := range []string{"512K", "1K", "1.5G"} {
+		s, err := gash.Parse("resources memory=" + spec + "\n")
+		if err != nil {
+			t.Fatalf("%s: %v", spec, err)
+		}
+		if s.Header.MemoryMB < 1 {
+			t.Fatalf("%s: memory=%d, se esperaba >= 1", spec, s.Header.MemoryMB)
+		}
+	}
+	if s, err := gash.Parse("resources memory=1.5G\n"); err != nil || s.Header.MemoryMB != 1536 {
+		t.Fatalf("1.5G parse=%+v err=%v", s, err)
+	}
+}
+
+func TestParseRejectsBadName(t *testing.T) {
+	if _, err := gash.Parse("name con/slash\n"); err == nil {
+		t.Fatal("name con / aceptado")
+	}
+	if _, err := gash.Parse("name con.punto\n"); err == nil {
+		t.Fatal("name con . aceptado")
+	}
+}
+
+func TestParseNotifyViaList(t *testing.T) {
+	src := `name demo
+define j
+let
+  notify_when {not {eq oom_count 0}} then notify via {mail, desktop} to 1 data=log
+tel
+`
+	s, err := gash.Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := s.Defs["j"].Rules[0]
+	if len(r.Services) != 2 || r.Services[0] != "mail" || r.Services[1] != "desktop" {
+		t.Fatalf("services=%+v", r.Services)
+	}
+	if r.To != "1" || r.Data != "log" {
+		t.Fatalf("to/data=%q/%q", r.To, r.Data)
+	}
+}
+
+func TestParseRejectsNotifyHeaderAndReservedService(t *testing.T) {
+	if _, err := gash.Parse("notify email=a@b.c\n"); err == nil {
+		t.Fatal("notify en el header aceptado")
+	}
+	if _, err := gash.Parse("service desktop {bin:sh, applet:notify}\n"); err == nil {
+		t.Fatal("redefinición de servicio reservado aceptada")
+	}
+}
+
+func TestParseServiceNeedsApplet(t *testing.T) {
+	src := "service custom {bin:curl}\n"
+	if _, err := gash.Parse(src); err != nil {
+		t.Fatalf("applet por defecto: %v", err)
 	}
 }

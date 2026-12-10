@@ -10,14 +10,16 @@ import (
 // RuleSpec es la forma serializable de una Rule (las Rules son funciones y
 // no pueden viajar por NDJSON). gash las construye y el goblin las compila.
 type RuleSpec struct {
-	Kind    string `json:"kind"` // fail_when | abort_when | notify_when
-	Name    string `json:"name"`
-	Fact    string `json:"fact"` // text | oom | failed_count | time | mem_over
-	Op      string `json:"op,omitempty"`
-	Value   string `json:"value,omitempty"`
-	Channel string `json:"channel,omitempty"` // destino de notify_when
-	Data    string `json:"data,omitempty"`    // payload, o "log" para stderr_tail
-	Expr    Expr   `json:"expr,omitempty"`    // AST completo (cuando no es simple)
+	Kind     string   `json:"kind"` // fail_when | abort_when | notify_when
+	Name     string   `json:"name"`
+	Fact     string   `json:"fact"` // text | oom | failed_count | time | mem_over
+	Op       string   `json:"op,omitempty"`
+	Value    string   `json:"value,omitempty"`
+	Channel  string   `json:"channel,omitempty"` // primer servicio (compat)
+	Services []string `json:"services,omitempty"`
+	To       string   `json:"to,omitempty"`
+	Data     string   `json:"data,omitempty"` // payload, o "log" para stderr_tail
+	Expr     Expr     `json:"expr,omitempty"` // AST completo (cuando no es simple)
 }
 
 // Compile convierte una spec en una Rule ejecutable.

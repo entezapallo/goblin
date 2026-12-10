@@ -62,6 +62,7 @@ import (
 	"goblin/pkg/applets/uptime"
 	"goblin/pkg/applets/wc"
 	"goblin/pkg/applets/xargs"
+	"goblin/pkg/applets/yq"
 	"goblin/pkg/core"
 	"os"
 	"path/filepath"
@@ -69,9 +70,11 @@ import (
 
 type runFunc func(stdio *core.Stdio, args []string) int
 
-// registry: applets despachables (51 en total), incluidos pstree y los cinco
-// verbos de contrato. El catálogo vive acá y pathscope lo refleja en su
-// copia, con un test de drift en cmd/grimoire/registry_test.go.
+// registry: applets despachables (52 en total), incluidos pstree, los cinco
+// verbos de contrato e yq (embedded sobre yqlib). El catálogo vive acá y
+// pathscope lo refleja en su copia, con un test de drift en
+// cmd/grimoire/registry_test.go. shoutrrr no es un applet: es el middleware
+// de red interno de raven (internal/shoutrrr).
 var registry = map[string]runFunc{
 	"ash":             ash.Run,
 	"awk":             awk.Run,
@@ -124,6 +127,7 @@ var registry = map[string]runFunc{
 	"goblinresume":    goblinresume.Run,
 	"goblinkill":      goblinkill.Run,
 	"goblinlist":      goblinlist.Run,
+	"yq":              yq.Run,
 }
 
 // appletNames devuelve el catálogo ordenado; --list y --help lo comparten.

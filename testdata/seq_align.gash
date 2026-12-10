@@ -1,0 +1,7 @@
+name max 
+define job
+let
+tel
+grun job 
+ clustalo -i milsitios.fasta -o milsitios-al.fasta
+nurg

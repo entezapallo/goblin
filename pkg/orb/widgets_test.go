@@ -3,6 +3,7 @@ package orb_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ func TestLoadConfigInvalidFallsBack(t *testing.T) {
 func TestEventsOrdered(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("HOME", t.TempDir())
 	sub := filepath.Join(dir, "goblin")
 	if err := os.MkdirAll(sub, 0700); err != nil {
 		t.Fatal(err)
@@ -96,9 +98,32 @@ func TestSparklines(t *testing.T) {
 	}
 }
 
+func TestEventReadsGlobalSummary(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("HOME", home)
+	share := filepath.Join(home, ".local", "share", "goblin")
+	if err := os.MkdirAll(share, 0700); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"goblin_pid":7,"worker_pid":9,"cmd":["echo","hola"],"state":"success","ended_at":"2024-06-01T12:00:00Z"}` + "\n"
+	if err := os.WriteFile(filepath.Join(share, "history.jsonl"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	events := orb.Events("", 5)
+	if len(events) != 1 || events[0].Time.IsZero() {
+		t.Fatalf("events=%+v", events)
+	}
+	if !strings.Contains(events[0].Text, "goblin 7") {
+		t.Fatalf("texto=%q", events[0].Text)
+	}
+}
+
 func TestEventTimeParsing(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("HOME", t.TempDir())
 	sub := filepath.Join(dir, "goblin")
 	_ = os.MkdirAll(sub, 0700)
 	_ = os.WriteFile(filepath.Join(sub, "history.jsonl"), []byte(

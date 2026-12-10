@@ -312,10 +312,19 @@ cmd_remove() {
     name=$1
     check_name "$name"
     t=$(require_group "$name")
-    # Los subdirectorios step-N/w-I pueden quedar del goroutine de
-    # on_leftover; se bajan vacíos de abajo hacia arriba antes del rmdir.
-    find "$t" -mindepth 1 -type d -depth -exec rmdir {} \; 2>/dev/null || true
-    rmdir "$t" || die "no se pudo borrar el grupo (¿está vacío?): $t"
+    # Después de cgroup.kill el kernel puede tardar en soltar los fd de los
+    # subgrupos; rmdir devuelve EBUSY durante unos milisegundos. Reintentamos
+    # de abajo hacia arriba antes de rendirnos.
+    i=0
+    while [ "$i" -lt 40 ]; do
+        find "$t" -mindepth 1 -type d -depth -exec rmdir {} \; 2>/dev/null || true
+        if rmdir "$t" 2>/dev/null; then
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.05
+    done
+    die "no se pudo borrar el grupo (¿está vacío?): $t"
 }
 
 # --- dispatch ---------------------------------------------------------

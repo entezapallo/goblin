@@ -82,11 +82,13 @@ const (
 
 // Rule es un predicado sobre Facts más, para notify, un comando a ejecutar.
 type Rule struct {
-	Kind    RuleKind
-	Name    string
-	When    func(Facts) bool
-	Channel string // destino de notify_when
-	Data    string // payload, o "log" para stderr_tail
+	Kind     RuleKind
+	Name     string
+	When     func(Facts) bool
+	Channel  string   // primer servicio (compat)
+	Services []string // servicios de la cláusula via
+	To       string   // índice o valor literal
+	Data     string   // payload, o "log" para stderr_tail
 }
 
 func textRule(kind RuleKind, name, pattern string) Rule {
@@ -124,13 +126,15 @@ func MemOverRule(kind RuleKind, name string, bytes uint64) Rule {
 
 // Effect es una acción que el actor debe ejecutar fuera del paquete.
 type Effect struct {
-	Kind    string // "abort", "notify", "hook", "close"
-	Step    string
-	Command string
-	Outcome Outcome
-	Message string
-	Channel string // notify_when: destino
-	Data    string // notify_when: payload
+	Kind     string // "abort", "notify", "hook", "close"
+	Step     string
+	Command  string
+	Outcome  Outcome
+	Message  string
+	Channel  string   // notify_when: primer servicio (compat)
+	Services []string // notify_when: servicios destino
+	To       string   // notify_when: destinatario/índice
+	Data     string   // notify_when: payload
 }
 
 const tailLimit = 50 * 1024 // últimos 50 KB del stderr, como fija el diseño
@@ -169,10 +173,13 @@ type Step struct {
 	Rules      []Rule
 	OnComplete string
 	OnFail     string
-	Labels     map[string]string
-	Cmd        []string
-	StartedAt  time.Time
-	ClosedAt   time.Time
+	// LeftoverSeconds es el `on_leftover term N` del define; 0 usa el
+	// default del goblin.
+	LeftoverSeconds int
+	Labels          map[string]string
+	Cmd             []string
+	StartedAt       time.Time
+	ClosedAt        time.Time
 
 	tail       bytes.Buffer
 	stdoutTail bytes.Buffer
@@ -353,7 +360,7 @@ func (s *Step) evaluate(now time.Time, peakBytes uint64, memOver bool) []Effect 
 				s.notifiedAt[r.Name] = now
 				out = append(out, Effect{
 					Kind: "notify", Step: s.ID,
-					Message: r.Name, Channel: r.Channel, Data: r.Data,
+					Message: r.Name, Channel: r.Channel, Services: r.Services, To: r.To, Data: r.Data,
 				})
 			}
 		}

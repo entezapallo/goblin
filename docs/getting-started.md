@@ -2,6 +2,9 @@
 
 ## Requisitos
 
+**Linux-only.** No hay soporte para macOS ni BSD: el contrato se implementa
+sobre cgroupfs y `/proc`. Los applets sueltos de `grimoire` sí son POSIX.
+
 - Linux con **cgroup v2** montado y delegado a tu usuario. Verificá:
 
   ```bash
@@ -21,8 +24,14 @@
 git clone git@github.com:entezapallo/goblin.git
 cd goblin
 make build          # binarios en _build/
-make install        # ~/.local/bin + symlinks de grimoire
+make install        # ~/.local/bin + gg + symlinks de grimoire
 ```
+
+Además de los 7 binarios, `make install` copia `scripts/gg` como `gg` y crea
+los symlinks de todos los applets de `grimoire` (incluido `yq`, embedded sobre
+`yqlib`) y de los verbos de contrato (`goblinlist`, etc.). No se instala
+ningún binario externo: `shoutrrr` vive adentro de `raven` como middleware de
+red. Al final corre un smoke contra lo instalado.
 
 Si `~/.local/bin` no está en tu `PATH`, agregalo.
 
@@ -79,7 +88,9 @@ El historial global está en `~/.local/share/goblin/history.jsonl`.
 ## Verificar que todo funciona
 
 ```bash
-go test ./...       # 51 paquetes, incluye tests con cgroupfs real
+go test -p 1 ./...  # todos los paquetes, incluye tests con cgroupfs real
 make test-gg        # create → limit → freeze → kill → sweep
-./scripts/gg discover
+gg discover         # o ./scripts/gg discover, desde el repo
+summon -- sh -c 'echo hola'
+grimoire --list
 ```

@@ -54,12 +54,12 @@ func Run(stdio *core.Stdio, args []string) int {
 			files = append(files, arg)
 		}
 	}
-	if len(files) < 1 || (len(files) < 2 && !deleteSet) {
+	if len(files) < 1 || (len(files) < 2 && !deleteSet && !squeeze) {
 		return core.UsageError(stdio, "tr", "missing args")
 	}
 	fromSpec := files[0]
-	toSpec := ""
-	if !deleteSet {
+	toSpec := fromSpec
+	if !deleteSet && len(files) >= 2 {
 		toSpec = files[1]
 	}
 

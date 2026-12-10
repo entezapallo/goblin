@@ -192,7 +192,8 @@ func CompileExpr(spec RuleSpec) (Rule, error) {
 	}
 	expr := spec.Expr // copia para el closure
 	return Rule{
-		Kind: kind, Name: spec.Name, Channel: spec.Channel, Data: spec.Data,
+		Kind: kind, Name: spec.Name, Channel: spec.Channel,
+		Services: spec.Services, To: spec.To, Data: spec.Data,
 		When: func(f Facts) bool { return expr.Eval(f) },
 	}, nil
 }

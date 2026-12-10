@@ -35,6 +35,22 @@ func resolveSibling(name, env string) string {
 	return name
 }
 
+// detectTTY devuelve el terminal del instructor para notificaciones de
+// terminal. No falla si no hay (detached, CI).
+func detectTTY() string {
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		if p, err := os.Readlink("/proc/self/fd/0"); err == nil && p != "" {
+			return p
+		}
+	}
+	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	return f.Name()
+}
+
 func main() {
 	stdio := core.DefaultStdio()
 
@@ -73,7 +89,16 @@ func main() {
 		name = "gash-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 		script.Header.Name = name
 	}
-	scope, err := pathscope.Apply(name, os.Getenv("XDG_RUNTIME_DIR"), "")
+	if tty := detectTTY(); tty != "" {
+		_ = os.Setenv("RAVEN_TTY", tty)
+	}
+	if os.Getenv("RAVEN_TERMINAL") == "" && os.Getenv("TMUX") != "" {
+		_ = os.Setenv("RAVEN_TERMINAL", "tmux")
+	}
+	scope, err := pathscope.ApplyWithOptions(name, os.Getenv("XDG_RUNTIME_DIR"), "", pathscope.Options{
+		Dir:      script.Header.Dir,
+		FromPath: script.Header.FromPath,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gash: pathscope: %v\n", err)
 		os.Exit(1)

@@ -6,9 +6,11 @@ package summon
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -36,11 +38,21 @@ type Config struct {
 	HeadlessPolicy string
 	NotifyHook     string
 	Leftover       int
+	// StepTimeout limita cuánto espera WaitClosed a que un paso cierre.
+	// Cero (el default) espera sin límite: un job de horas no debe morir
+	// por un timeout arbitrario del launcher. Se puede fijar con
+	// GOBLIN_STEP_TIMEOUT ("30m", "0" para ilimitado).
+	StepTimeout time.Duration
 }
 
 const (
 	manifestWait = 5 * time.Second
-	stepWait     = 5 * time.Minute
+	// closeGrace es lo máximo que Close espera a que el goblin se retire
+	// solo tras el EOF del pipe de muerte. Con on_orphan=keep y pasos aún
+	// activos el goblin no sale; pasado este plazo se lo mata y se limpia
+	// el cgroup para no colgar al instructor.
+	closeGrace = 15 * time.Second
+	killGrace  = 5 * time.Second
 )
 
 func (c *Config) fillDefaults() error {
@@ -67,6 +79,18 @@ func (c *Config) fillDefaults() error {
 	}
 	if c.RuntimeDir == "" {
 		c.RuntimeDir = os.TempDir()
+	}
+	if c.StepTimeout == 0 {
+		if v := strings.TrimSpace(os.Getenv("GOBLIN_STEP_TIMEOUT")); v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return fmt.Errorf("summon: GOBLIN_STEP_TIMEOUT inválido %q: %w", v, err)
+			}
+			if d < 0 {
+				return fmt.Errorf("summon: GOBLIN_STEP_TIMEOUT no puede ser negativo: %s", v)
+			}
+			c.StepTimeout = d
+		}
 	}
 	return nil
 }
@@ -126,6 +150,8 @@ type Session struct {
 	readEnd  *os.File
 	writeEnd *os.File
 	goblin   *exec.Cmd
+	done     chan struct{}
+	waitErr  error
 }
 
 // applyUnborn aplica la política cuando el goblin no llegó a nacer.
@@ -232,7 +258,14 @@ func StartSession(cfg Config) (session *Session, err error) {
 		ID: cfg.ID, Socket: socket, CGroup: cgroup, Base: base,
 		GGPath: cfg.GGPath, RuntimeDir: cfg.RuntimeDir,
 		cfg: cfg, readEnd: readEnd, writeEnd: writeEnd, goblin: goblin,
+		done: make(chan struct{}),
 	}
+	// Un único reaper es dueño de Wait(): así Close y WaitClosed pueden
+	// detectar la muerte del goblin sin llamar Wait() dos veces.
+	go func() {
+		s.waitErr = goblin.Wait()
+		close(s.done)
+	}()
 	// El pipe lo abre el hijo, así que el padre puede soltar su copia.
 	if readEnd != nil {
 		defer readEnd.Close()
@@ -240,9 +273,35 @@ func StartSession(cfg Config) (session *Session, err error) {
 	}
 	if err := cfg.waitManifest(); err != nil {
 		s.release()
+		s.killAndReap()
 		return nil, err
 	}
 	return s, nil
+}
+
+// exited informa si el proceso del goblin ya terminó.
+func (s *Session) exited() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// killAndReap mata el goblin (si sigue vivo) y espera a que el reaper lo
+// coseche, para no dejar un zombie cuando StartSession falla.
+func (s *Session) killAndReap() {
+	if s.goblin == nil || s.goblin.Process == nil {
+		return
+	}
+	if !s.exited() {
+		_ = s.goblin.Process.Kill()
+	}
+	select {
+	case <-s.done:
+	case <-time.After(killGrace):
+	}
 }
 
 // Submit manda un evento al goblin de la sesión.
@@ -263,9 +322,21 @@ func (s *Session) SubmitStep(e gutils.Event) (gutils.Event, error) {
 }
 
 // WaitClosed espera a que el paso figure closed en el resumen del actor.
+// Sin StepTimeout espera indefinidamente; si el goblin muere antes, falla
+// de inmediato en vez de hacer polling contra un socket inexistente.
 func (s *Session) WaitClosed(step string) error {
-	deadline := time.Now().Add(stepWait)
-	for time.Now().Before(deadline) {
+	var deadline time.Time
+	if s.cfg.StepTimeout > 0 {
+		deadline = time.Now().Add(s.cfg.StepTimeout)
+	}
+	for {
+		if s.exited() {
+			<-s.done
+			if s.waitErr != nil {
+				return fmt.Errorf("summon: el goblin terminó antes de cerrar %s: %w", step, s.waitErr)
+			}
+			return fmt.Errorf("summon: el goblin terminó antes de cerrar %s", step)
+		}
 		resp, err := gutils.Call(s.Socket, gutils.Event{Type: "list"})
 		if err == nil {
 			for _, info := range resp.Steps {
@@ -274,9 +345,11 @@ func (s *Session) WaitClosed(step string) error {
 				}
 			}
 		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return fmt.Errorf("summon: el paso %s no cerró en %s", step, s.cfg.StepTimeout)
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("summon: el paso %s no cerró", step)
 }
 
 // release cierra el pipe: el goblin ve EOF y aplica on_orphan.
@@ -287,11 +360,21 @@ func (s *Session) release() {
 	}
 }
 
-// Close retira la sesión y limpia el cgroup.
+// Close retira la sesión y limpia el cgroup. Si el goblin no sale solo
+// (on_orphan=keep con pasos todavía activos), lo mata pasado closeGrace
+// en vez de bloquear al instructor para siempre.
 func (s *Session) Close() {
 	s.release()
 	if s.goblin != nil {
-		_ = s.goblin.Wait()
+		select {
+		case <-s.done:
+		case <-time.After(closeGrace):
+			_ = s.goblin.Process.Kill()
+			select {
+			case <-s.done:
+			case <-time.After(killGrace):
+			}
+		}
 	}
 	CleanupByName(s.GGPath, filepath.Dir(s.Base), s.ID)
 }
@@ -335,12 +418,38 @@ func Launch(cfg Config) (string, error) {
 // CleanupByName borra el cgroup de un goblin ya terminado (best-effort).
 func CleanupByName(ggPath, ancestor, id string) {
 	base := filepath.Join(ancestor, "goblin")
+	env := append(os.Environ(), "GOBLIN_CGROUP="+base)
 	kill := exec.Command(ggPath, "kill", id) // #nosec G204
-	kill.Env = append(os.Environ(), "GOBLIN_CGROUP="+base)
+	kill.Env = env
 	_ = kill.Run()
 	remove := exec.Command(ggPath, "remove", id) // #nosec G204
-	remove.Env = append(os.Environ(), "GOBLIN_CGROUP="+base)
+	remove.Env = env
 	_ = remove.Run()
+	// cgroup.kill puede tardar en soltar los procesos/zombies del subárbol;
+	// si gg remove no pudo, bajamos los subgrupos vacíos directamente.
+	removeCgroupTree(filepath.Join(base, id))
+}
+
+// removeCgroupTree borra de abajo hacia arriba los directorios de un cgroup
+// vacío. Es best-effort: si otro proceso los está usando, se reintenta.
+func removeCgroupTree(root string) {
+	var dirs []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i]) > len(dirs[j]) })
+	for _, dir := range dirs {
+		for i := 0; i < 20; i++ {
+			err := os.Remove(dir)
+			if err == nil || os.IsNotExist(err) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
 }
 
 // ReadManifest lee directamente la placa (sin depender de XDG_RUNTIME_DIR).

@@ -1,0 +1,10 @@
+Hard fork podado de github.com/nicholas-fedor/shoutrrr v0.25.1.
+
+Snapshot copiado al árbol de goblin sin la CLI (cobra: send/verify/generate/
+docs/completion), sin pkg/router, y con solo los servicios de notificación
+que usa el middleware de red de raven: smtp, teams, slack, telegram, discord,
+mattermost, zulip, ntfy, pushover, generic y logger. Los tests upstream, los
+mocks y el resto de los servicios no se copiaron.
+
+Licencia MIT de upstream (ver LICENSE.md en este directorio), Copyright
+(c) 2026 Nicholas Fedor y los autores originales de containeroo/shoutrrr.

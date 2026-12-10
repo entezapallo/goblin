@@ -14,6 +14,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -55,9 +56,14 @@ func main() {
 		GuardBin:     os.Getenv("GOBLIN_GUARD"),        // supervisor de liveness
 		WorkDirRoot:  os.Getenv("GOBLIN_WORKDIR_ROOT"), // cwd fijo (config de pathscope)
 		OrphanPolicy: os.Getenv("GOBLIN_ORPHAN"),       // keep | kill | freeze
-		NotifyHook:   os.Getenv("GOBLIN_NOTIFY"),       // sh -c para notify_when
+		NotifyHook:   os.Getenv("GOBLIN_NOTIFY"),       // compat: legacy
 		OnComplete:   os.Getenv("GOBLIN_ON_COMPLETE"),
 		OnFail:       os.Getenv("GOBLIN_ON_FAIL"),
+	}
+	if v := os.Getenv("GOBLIN_NOTIFY_SERVICES"); v != "" {
+		if err := json.Unmarshal([]byte(v), &cfg.Services); err != nil {
+			fmt.Fprintf(os.Stderr, "goblin: servicios inválidos: %v\n", err)
+		}
 	}
 	if v := os.Getenv("GOBLIN_LEFTOVER"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {

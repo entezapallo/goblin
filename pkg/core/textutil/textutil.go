@@ -220,11 +220,13 @@ func ExtractKey(line string, field, char int, sep string) string {
 	return key
 }
 
-// ParseSet expands a tr-style set with ranges (e.g. a-z).
+// ParseSet expands a tr-style set with ranges (e.g. a-z) and backslash
+// escapes (\n, \t, \0NNN). Escapes are decoded before ranges are expanded,
+// so "\n-\r" is a valid range.
 func ParseSet(spec string) ([]rune, error) {
 	var out []rune
 	runes := []rune(spec)
-	for i := 0; i < len(runes); i++ {
+	for i := 0; i < len(runes); {
 		// Check for POSIX character classes: [:alnum:], [:alpha:], etc.
 		if runes[i] == '[' && i+1 < len(runes) && runes[i+1] == ':' {
 			end := -1
@@ -239,26 +241,63 @@ func ParseSet(spec string) ([]rune, error) {
 				chars := posixClass(className)
 				if chars != nil {
 					out = append(out, chars...)
-					i = end + 1 // skip past :]
+					i = end + 2 // skip past :]
 					continue
 				}
 			}
 		}
-		if i+2 < len(runes) && runes[i+1] == '-' {
-			start := runes[i]
-			end := runes[i+2]
+		start := readSetRune(runes, &i)
+		if i+1 < len(runes) && runes[i] == '-' {
+			i++ // skip '-'
+			end := readSetRune(runes, &i)
 			if end < start {
 				return nil, fmt.Errorf("invalid range")
 			}
 			for r := start; r <= end; r++ {
 				out = append(out, r)
 			}
-			i += 2
 			continue
 		}
-		out = append(out, runes[i])
+		out = append(out, start)
 	}
 	return out, nil
+}
+
+// readSetRune consumes one element of a set, decoding backslash escapes.
+func readSetRune(runes []rune, i *int) rune {
+	if *i < len(runes) && runes[*i] == '\\' && *i+1 < len(runes) {
+		*i++
+		c := runes[*i]
+		*i++
+		switch c {
+		case 'n':
+			return '\n'
+		case 't':
+			return '\t'
+		case 'r':
+			return '\r'
+		case 'v':
+			return '\v'
+		case 'f':
+			return '\f'
+		case 'a':
+			return '\a'
+		case 'b':
+			return '\b'
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			value := int(c - '0')
+			for n := 0; n < 2 && *i < len(runes) && runes[*i] >= '0' && runes[*i] <= '7'; n++ {
+				value = value*8 + int(runes[*i]-'0')
+				*i++
+			}
+			return rune(value)
+		default:
+			return c // escape desconocido: carácter literal
+		}
+	}
+	r := runes[*i]
+	*i++
+	return r
 }
 
 func posixClass(name string) []rune {

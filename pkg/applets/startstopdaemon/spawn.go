@@ -15,6 +15,7 @@ type SpawnConfig struct {
 	Args       []string
 	CgroupFD   int
 	Env        []string   // si es nil, hereda os.Environ()
+	Dir        string     // cwd del worker; vacío = heredar
 	Stdout     io.Writer  // nil = descartar
 	Stderr     io.Writer  // nil = descartar
 	ExtraFiles []*os.File // fd 3, 4... en el hijo
@@ -32,6 +33,9 @@ func SpawnInner(cfg SpawnConfig) (*exec.Cmd, error) {
 	}
 	if cfg.Env != nil {
 		cmd.Env = cfg.Env
+	}
+	if cfg.Dir != "" {
+		cmd.Dir = cfg.Dir
 	}
 	cmd.Stdout = cfg.Stdout
 	cmd.Stderr = cfg.Stderr

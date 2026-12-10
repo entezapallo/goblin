@@ -20,7 +20,7 @@ func buildBinaries(t *testing.T) (binDir string) {
 		t.Fatal(err)
 	}
 	binDir = t.TempDir()
-	for name, pkg := range map[string]string{"goblin": "./cmd/goblin", "gash": "./cmd/gash", "gguard": "./cmd/gguard"} {
+	for name, pkg := range map[string]string{"goblin": "./cmd/goblin", "gash": "./cmd/gash", "gguard": "./cmd/gguard", "grimoire": "./cmd/grimoire"} {
 		cmd := exec.Command("go", "build", "-o", filepath.Join(binDir, name), pkg)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -39,7 +39,8 @@ func waitFile(t *testing.T, path, want string) {
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-	t.Fatalf("archivo %s no contiene %q", path, want)
+	data, readErr := os.ReadFile(path)
+	t.Fatalf("archivo %s no contiene %q (leyó %q, err=%v)", path, want, string(data), readErr)
 }
 
 func TestRunnerEndToEnd(t *testing.T) {
@@ -55,6 +56,7 @@ func TestRunnerEndToEnd(t *testing.T) {
 	workDir := t.TempDir()
 	marker := filepath.Join(workDir, "marker.txt")
 	hook := filepath.Join(workDir, "hook.txt")
+	cwdFile := filepath.Join(workDir, "cwd.txt")
 
 	name := fmt.Sprintf("gash-test-%d-%d", os.Getpid(), time.Now().UnixNano())
 	ancestorOut, err := exec.Command(filepath.Join(root, "scripts", "gg"), "discover").Output()
@@ -82,9 +84,10 @@ tel
 echo start
 grun job part=2
   printf worked > %s
+  pwd > %s
 nurg
 echo end
-`, name, hook, marker)
+`, name, hook, marker, cwdFile)
 
 	scriptPath := filepath.Join(workDir, "test.gsh")
 	if err := os.WriteFile(scriptPath, []byte(src), 0600); err != nil {
@@ -92,6 +95,7 @@ echo end
 	}
 
 	cmd := exec.Command(filepath.Join(binDir, "gash"), scriptPath)
+	cmd.Dir = root
 	cmd.Env = append(os.Environ(),
 		"GOBLIN_GG="+filepath.Join(root, "scripts", "gg"),
 		"GOBLIN_BIN="+filepath.Join(binDir, "goblin"),
@@ -106,6 +110,8 @@ echo end
 
 	waitFile(t, marker, "worked")
 	waitFile(t, hook, "done")
+	wantCwd := root + "\n"
+	waitFile(t, cwdFile, wantCwd)
 
 	// El goblin se retiró con el script: no debe quedar manifiesto.
 	deadline := time.Now().Add(8 * time.Second)
@@ -116,6 +122,27 @@ echo end
 		time.Sleep(30 * time.Millisecond)
 	}
 	t.Fatal("el manifiesto de gash-test quedó huérfano")
+}
+
+func TestAshModeRequiresMarker(t *testing.T) {
+	binDir := buildBinaries(t)
+	body := filepath.Join(t.TempDir(), "body.sh")
+	if err := os.WriteFile(body, []byte("printf hola\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(filepath.Join(binDir, "gash"), "--ash", body)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "GOBLIN_ID") {
+		t.Fatalf("sin marker: err=%v out=%q", err, out)
+	}
+
+	cmd = exec.Command(filepath.Join(binDir, "gash"), "--ash", body)
+	cmd.Env = append(os.Environ(), "GOBLIN_ID=test-worker")
+	out, err = cmd.CombinedOutput()
+	if err != nil || string(out) != "hola" {
+		t.Fatalf("con marker: err=%v out=%q", err, out)
+	}
 }
 
 func TestParseViaAPI(t *testing.T) {

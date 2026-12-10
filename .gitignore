@@ -1,3 +1,6 @@
 /_build/
 /coverage.out
 /dev/
+
+# PDFs generados a partir de los .tex (estos sí se versionan).
+/future-backends-*.pdf

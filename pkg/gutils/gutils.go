@@ -9,15 +9,31 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sync"
 	"time"
 
 	"goblin/pkg/contract"
+	"goblin/pkg/notify"
 )
 
 const connectTimeout = 5 * time.Second
+
+// maxLineBytes es el techo de una línea NDJSON (respuestas de list, eventos
+// de salida de workers). El default de bufio.Scanner (64 KiB) es demasiado
+// chico para jobs reales: una línea larga cortaba el drenaje del pipe y
+// dejaba al worker bloqueado escribiendo.
+const maxLineBytes = 16 << 20
+
+// newScanner devuelve un scanner con buffer grande y el mismo límite en
+// Call, Serve y el drenaje de stdout/stderr.
+func newScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	return sc
+}
 
 // callTimeout es var para poder acortarlo en los tests de timeout.
 var callTimeout = 10 * time.Second
@@ -63,14 +79,17 @@ type Event struct {
 	Rules      []contract.RuleSpec `json:"rules,omitempty"`
 	OnComplete string              `json:"on_complete,omitempty"`
 	OnFail     string              `json:"on_fail,omitempty"`
-	State      State               `json:"state,omitempty"`
-	Error      string              `json:"error,omitempty"`   // solo Type:"error"
-	Message    string              `json:"message,omitempty"` // informativo (death, ok)
-	Line       string              `json:"line,omitempty"`    // texto de stdout/stderr
-	Steps      []StepInfo          `json:"steps,omitempty"`   // respuesta de list
-	ExitCode   int                 `json:"exit_code,omitempty"`
-	OOM        bool                `json:"oom,omitempty"`
-	Stream     string              `json:"stream,omitempty"` // stdout|stderr, eventos internos de salida
+	// LeftoverSeconds pisa el on_leftover global para este paso. Cero usa
+	// el default del goblin.
+	LeftoverSeconds int        `json:"leftover_seconds,omitempty"`
+	State           State      `json:"state,omitempty"`
+	Error           string     `json:"error,omitempty"`   // solo Type:"error"
+	Message         string     `json:"message,omitempty"` // informativo (death, ok)
+	Line            string     `json:"line,omitempty"`    // texto de stdout/stderr
+	Steps           []StepInfo `json:"steps,omitempty"`   // respuesta de list
+	ExitCode        int        `json:"exit_code,omitempty"`
+	OOM             bool       `json:"oom,omitempty"`
+	Stream          string     `json:"stream,omitempty"` // stdout|stderr, eventos internos de salida
 }
 
 // Config describe el goblin efímero que se va a levantar.
@@ -80,15 +99,17 @@ type Config struct {
 	CGroupPath      string
 	DeathPipeFD     int
 	OwnerPID        int
-	GGPath          string          // binario gg; por defecto "gg"
-	GuardBin        string          // supervisor de liveness; por defecto "gguard"
-	OrphanPolicy    string          // keep | kill | freeze; default keep
-	NotifyHook      string          // canal default de notify_when
-	RuntimeDir      string          // XDG_RUNTIME_DIR para notificaciones/historial
-	LeftoverSeconds int             // term antes de matar lo que quedó en el paso
-	Rules           []contract.Rule // reglas aplicadas a cada paso
-	OnComplete      string          // hook sh -c al cerrar un paso con éxito
-	OnFail          string          // hook sh -c al cerrar un paso fallido
+	GGPath          string           // binario gg; por defecto "gg"
+	GuardBin        string           // supervisor de liveness; por defecto "gguard"
+	WorkDirRoot     string           // cwd fijo del worker; vacío = workDir por worker
+	OrphanPolicy    string           // keep | kill | freeze; default keep
+	NotifyHook      string           // legacy: primer servicio (ya no se usa para decidir)
+	Services        []notify.Service // servicios del header de gash
+	RuntimeDir      string           // XDG_RUNTIME_DIR para notificaciones/historial
+	LeftoverSeconds int              // term antes de matar lo que quedó en el paso
+	Rules           []contract.Rule  // reglas aplicadas a cada paso
+	OnComplete      string           // hook sh -c al cerrar un paso con éxito
+	OnFail          string           // hook sh -c al cerrar un paso fallido
 }
 
 // Call envía un Event al socket path y espera la respuesta. Si el goblin
@@ -108,7 +129,7 @@ func Call(socketPath string, req Event) (Event, error) {
 		return Event{}, err
 	}
 
-	scanner := bufio.NewScanner(conn)
+	scanner := newScanner(conn)
 	if !scanner.Scan() {
 		if err := scanner.Err(); err != nil {
 			return Event{}, err
@@ -166,7 +187,11 @@ func Serve(socketPath string, handle Handler, wg *sync.WaitGroup) error {
 func serveConn(conn net.Conn, handle Handler) {
 	defer conn.Close()
 
-	scanner := bufio.NewScanner(conn)
+	// Una conexión que se abre y no manda nada no debe retener el goroutine
+	// (ni bloquear connWG.Wait() en Run) para siempre.
+	_ = conn.SetReadDeadline(time.Now().Add(callTimeout))
+
+	scanner := newScanner(conn)
 	if !scanner.Scan() {
 		return
 	}

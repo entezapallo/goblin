@@ -17,8 +17,9 @@ import (
 
 // SpawnInto lanza guardBin "3" -- cmd... dentro de cgroupPath, sin esperar a
 // que termine, y devuelve el *exec.Cmd del guard. El hijo del guard es el
-// worker real y hereda GOBLIN_ID para direccionar a su goblin.
-func SpawnInto(id, cgroupPath, workDir string, argv []string, stdout, stderr io.Writer, livenessRead *os.File, guardBin string) (*exec.Cmd, error) {
+// worker real y hereda GOBLIN_ID para direccionar a su goblin. cwd fija el
+// directorio de trabajo del worker (workDir sigue siendo su dir de status).
+func SpawnInto(id, cgroupPath, workDir, cwd string, argv []string, stdout, stderr io.Writer, livenessRead *os.File, guardBin string) (*exec.Cmd, error) {
 	if len(argv) == 0 {
 		return nil, fmt.Errorf("goblin: comando vacío")
 	}
@@ -38,6 +39,7 @@ func SpawnInto(id, cgroupPath, workDir string, argv []string, stdout, stderr io.
 		Args:       guardArgs,
 		CgroupFD:   int(dir.Fd()),
 		Env:        env,
+		Dir:        cwd,
 		Stdout:     stdout,
 		Stderr:     stderr,
 		ExtraFiles: []*os.File{livenessRead},

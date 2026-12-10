@@ -5,7 +5,14 @@
 ```sh
 name pipeline
 resources memory=4G cpu=2 workers=2
-notify email=yo@example.com
+dir .
+frompath samtools
+
+service mail {
+  bin:shoutrrr,
+  applet:smtp,
+  params{ url:$MAIL_URL, to:yo@example.com }
+}
 
 def map
 let
@@ -52,14 +59,18 @@ goblinkill -g demo <pid>
 ## Notificaciones
 
 `notify_when` y el evento `unborn` escriben en
-`$XDG_RUNTIME_DIR/goblin/notifications.jsonl`:
+`$XDG_RUNTIME_DIR/goblin/notifications.jsonl`. Cada línea lleva el payload y
+las primitivas que `raven serve` debe ejecutar:
 
 ```json
-{"ts":"2026-11-17T12:00:00Z","channel":"email","data":"alerta"}
+{"ts":"2026-11-17T12:00:00Z","id":"...","channel":"mail","data":"alerta","emits":[{"kind":"shoutrrr","service":"mail","url":"$MAIL_URL","stdin":"alerta"}]}
 ```
 
-Los canales son datos, no credenciales: `raven` no habla por red. Si querés
-enviar un mail de verdad, enganchá un consumer de ese archivo.
+Los servicios se declaran en el header (`service name {bin, applet, params}`)
+y se nombran en la regla (`then notify via mail to 0 data=log`). Los secretos
+se pasan como nombres de variable ($VAR), nunca como valores en el archivo.
+`raven` es solo el tubo que ejecuta esas primitivas con timeout, reintentos y
+un state file; `raven serve` corre como daemon de usuario.
 
 ## Historial y debug
 

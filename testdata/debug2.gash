@@ -1,0 +1,10 @@
+name min
+define job
+let
+tel
+grun job
+  pwd > /tmp/opencode/gash-debug2.txt
+  command -v clustalo >> /tmp/opencode/gash-debug2.txt 2>&1
+  clustalo -i milsitios.fasta -o /tmp/opencode/out2.aln >> /tmp/opencode/gash-debug2.txt 2>&1
+  echo "exit=$?" >> /tmp/opencode/gash-debug2.txt
+nurg

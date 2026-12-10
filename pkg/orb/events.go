@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"goblin/pkg/history"
 )
 
 // Event es una línea ya interpretada de history.jsonl o notifications.jsonl.
@@ -28,8 +30,17 @@ func Events(runtimeDir string, n int) []Event {
 	}
 	dir := filepath.Join(runtimeDir, "goblin")
 	var out []Event
-	for _, name := range []string{"history.jsonl", "notifications.jsonl"} {
-		out = append(out, readEventFile(filepath.Join(dir, name))...)
+	// history.SummaryPath() es el resumen persistente que escribe cada
+	// goblin al cerrar un paso. El history.jsonl del runtime se mantiene
+	// por compatibilidad, y notifications.jsonl es el feed vivo.
+	paths := []string{
+		filepath.Join(dir, "history.jsonl"),
+		filepath.Join(dir, "notifications.jsonl"),
+		filepath.Join(dir, "notifications.jsonl.1"),
+		history.SummaryPath(),
+	}
+	for _, path := range paths {
+		out = append(out, readEventFile(path)...)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 	if len(out) > n {

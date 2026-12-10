@@ -5,7 +5,7 @@
 package gutils
 
 import (
-	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +20,7 @@ import (
 
 	"goblin/pkg/applets/gprocutil"
 	"goblin/pkg/contract"
+	"goblin/pkg/emit"
 	"goblin/pkg/history"
 	"goblin/pkg/manifest"
 	"goblin/pkg/notify"
@@ -153,33 +154,51 @@ func (a *actor) readPeak(name string) (uint64, bool) {
 	return peak, oom
 }
 
-func (a *actor) runHook(command string, labels map[string]string) {
+// hookTimeout acota los hooks on_job_exit/on_error. Un hook colgado no
+// puede bloquear el único loop del actor (list/pause/kill y el drenaje de
+// salidas dependen de él).
+var hookTimeout = 30 * time.Second
+
+func (a *actor) runHook(command string, labels map[string]string, workDir string) {
 	if strings.TrimSpace(command) == "" {
 		return
 	}
-	c := exec.Command("sh", "-c", command) // #nosec G204 -- hook declarado por el instructor
+	ctx, cancel := context.WithTimeout(context.Background(), hookTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, "sh", "-c", command) // #nosec G204 -- hook declarado por el instructor
 	env := append(os.Environ(), "GOBLIN_ID="+a.cfg.ID, "GOBLIN_STATE="+string(a.goblinState))
 	for k, v := range labels {
 		env = append(env, "GOBLIN_LABEL_"+k+"="+v)
 	}
 	c.Env = env
+	if workDir != "" {
+		c.Dir = workDir
+	}
+	// Matar el grupo completo, no solo el sh: un hook que lanza un hijo
+	// colgado tampoco debe sobrevivir al timeout.
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.Cancel = func() error {
+		if c.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+	}
+	c.WaitDelay = 5 * time.Second
 	c.Stdout = os.Stderr
 	c.Stderr = os.Stderr
 	if err := c.Run(); err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "goblin: hook cancelado tras %s: %v\n", hookTimeout, err)
+			return
+		}
 		fmt.Fprintf(os.Stderr, "goblin: hook: %v\n", err)
 	}
 }
 
-// emit publica un notify_when en notifications.jsonl. `data=log` usa el
-// stderr_tail del paso.
+// emit compila el efecto a primitivas y publica el evento. `data=log` usa el
+// stderr_tail del paso. Los servicios reservados se agregan siempre; los del
+// header ganan si repiten nombre.
 func (a *actor) emit(e contract.Effect) {
-	channel := e.Channel
-	if channel == "" {
-		channel = a.cfg.NotifyHook
-	}
-	if channel == "" {
-		channel = "default"
-	}
 	data := e.Data
 	if data == "" {
 		data = e.Message
@@ -189,7 +208,30 @@ func (a *actor) emit(e contract.Effect) {
 			data = strings.TrimSpace(step.Tail())
 		}
 	}
-	if err := notify.Emit(a.runtimeDir(), channel, data); err != nil {
+	services := append([]notify.Service{}, notify.BuiltinServices()...)
+	for _, svc := range a.cfg.Services {
+		replaced := false
+		for i := range services {
+			if services[i].Name == svc.Name {
+				services[i] = svc
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			services = append(services, svc)
+		}
+	}
+	primitives := emit.Compile(services, e, data)
+	channel := e.Channel
+	if channel == "" && len(primitives) > 0 {
+		channel = primitives[0].Service
+	}
+	if channel == "" {
+		channel = "default"
+	}
+	ev := notify.Event{Channel: channel, Data: data, Emits: primitives}
+	if err := notify.EmitEvent(a.runtimeDir(), ev); err != nil {
 		fmt.Fprintf(os.Stderr, "goblin: notify: %v\n", err)
 	}
 }
@@ -227,7 +269,7 @@ func (a *actor) recordHistory(step *contract.Step) {
 		StartedAt: step.StartedAt,
 		EndedAt:   step.ClosedAt,
 	})
-	_ = history.AppendGoblinLog(os.Getpid(), map[string]any{
+	_ = history.AppendGoblinLogByID(a.cfg.ID, map[string]any{
 		"event": "step_closed", "step": step.ID,
 		"state": step.Status(), "labels": step.Labels,
 	})
@@ -307,7 +349,14 @@ func (a *actor) apply(effects []contract.Effect) {
 			if step := a.steps[e.Step]; step != nil {
 				labels = step.Labels
 			}
-			a.runHook(e.Command, labels)
+			workDir := ""
+			for _, w := range a.workers {
+				if w.step == e.Step {
+					workDir = w.workDir
+					break
+				}
+			}
+			a.runHook(e.Command, labels, workDir)
 		case "close":
 			a.recordTree(e.Step)
 			a.recordHistory(a.steps[e.Step])
@@ -315,7 +364,11 @@ func (a *actor) apply(effects []contract.Effect) {
 			for pid := range a.workers {
 				known[pid] = true
 			}
-			a.cleanupStep(e.Step, known)
+			leftover := 0
+			if step := a.steps[e.Step]; step != nil {
+				leftover = step.LeftoverSeconds
+			}
+			a.cleanupStep(e.Step, known, leftover)
 			if a.orphaned && a.noActiveSteps() {
 				a.finish = true
 			}
@@ -326,9 +379,12 @@ func (a *actor) apply(effects []contract.Effect) {
 // cleanupStep aplica on_leftover: term a lo que quedó en el cgroup del
 // paso, espera, y luego kill + remove. Se hace en goroutine para no
 // bloquear el actor mientras espera.
-func (a *actor) cleanupStep(stepID string, known map[int]bool) {
+func (a *actor) cleanupStep(stepID string, known map[int]bool, leftover int) {
 	name := a.cfg.ID + "/" + stepID
-	seconds := a.cfg.LeftoverSeconds
+	seconds := leftover
+	if seconds <= 0 {
+		seconds = a.cfg.LeftoverSeconds
+	}
 	if seconds <= 0 {
 		seconds = 10
 	}
@@ -412,6 +468,7 @@ func (a *actor) submit(e Event) Event {
 		onFail = e.OnFail
 	}
 	step := contract.NewStep(stepID, rules, onComplete, onFail, e.Labels, e.Cmd)
+	step.LeftoverSeconds = e.LeftoverSeconds
 	step.SetFileSize(func(path string) int64 {
 		if path == "" {
 			return 0
@@ -453,7 +510,11 @@ func (a *actor) submit(e Event) Event {
 			_ = stderrR.Close()
 			return Event{Type: "error", Error: err.Error()}
 		}
-		proc, err := SpawnInto(a.cfg.ID, a.cgroupAbs(wname), workDir, e.Cmd, stdoutW, stderrW, liveRead, a.cfg.GuardBin)
+		cwd := workDir
+		if a.cfg.WorkDirRoot != "" {
+			cwd = a.cfg.WorkDirRoot
+		}
+		proc, err := SpawnInto(a.cfg.ID, a.cgroupAbs(wname), workDir, cwd, e.Cmd, stdoutW, stderrW, liveRead, a.cfg.GuardBin)
 		_ = liveRead.Close() // el hijo ya tiene su copia
 		if err != nil {
 			_ = liveWrite.Close()
@@ -475,9 +536,12 @@ func (a *actor) submit(e Event) Event {
 		for stream, reader := range map[string]*io.PipeReader{"stdout": stdoutR, "stderr": stderrR} {
 			go func(stream string, reader *io.PipeReader) {
 				defer reader.Close()
-				scanner := bufio.NewScanner(reader)
+				scanner := newScanner(reader)
 				for scanner.Scan() {
 					a.notify(Event{Type: "output", PID: pid, Stream: stream, Line: scanner.Text()})
+				}
+				if err := scanner.Err(); err != nil {
+					fmt.Fprintf(os.Stderr, "goblin: salida %s del worker %d: %v\n", stream, pid, err)
 				}
 			}(stream, reader)
 		}
@@ -687,6 +751,10 @@ func watchDeathPipe(deathPipe *os.File, a *actor) {
 func Run(cfg Config) error {
 	a := newActor(cfg)
 	go a.run()
+
+	// La retención de 30 días del resumen global se aplica al nacer cada
+	// goblin; antes nadie llamaba a Compact y el archivo crecía sin límite.
+	go func() { _ = history.Compact() }()
 
 	if cfg.DeathPipeFD >= 0 {
 		deathPipe := os.NewFile(uintptr(cfg.DeathPipeFD), "deathpipe")

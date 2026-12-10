@@ -1,15 +1,25 @@
 # La DSL `gash`
 
 `gash` es un frontend/prepass sobre `ash`: parsea el header y los bloques, y
-delega los cuerpos de shell al intérprete `ash` real del fork (349/349 en su
-suite). No modifica el parser de `ash`.
+delega los cuerpos de shell al intérprete `ash` real del fork. El testsuite de
+busybox incluido en `testdata/ash_test` se corre contra `grimoire` como `ash`
+(`TestAshBusyboxDiff`): 329 casos pasan contra sus `.right` y 4 diferencias
+conocidas se documentan en el propio test.
 
 ## Estructura de un `.gsh`
 
 ```sh
 name alineamiento              # header
 resources memory=2G cpu=2 workers=2
-notify email=yo@example.com
+dir /srv/alineamiento
+frompath mi-herramienta
+
+service mail {
+  bin:shoutrrr,
+  applet:smtp,
+  params{ url:$MAIL_URL, to:yo@example.com, to:otro@example.com }
+}
+
 on_orphan keep
 on_unborn kill
 on_headless kill
@@ -22,16 +32,15 @@ let
     labels part=1
     abort_when {and {gte failed_count 2} {match 'CUDA out of memory' in stderr}}
     fail_when {extreme}
-    notify_when {not {eq oom_count 0}} then notify via email data=log
+    notify_when {not {eq oom_count 0}} then notify via {mail, desktop} to 1 data=log
     on_job_exit echo OK
     on_error echo FAIL
-    on_exit kill
     on_leftover term 10
 tel
 
 echo inicio                    # shell normal
 grun align part=2              # ejecuta el paso
-    bwa mem ref.fq reads.fq > out.sam
+    mi-herramienta -i ref.fq -o out.sam
 nurg
 echo fin
 ```
@@ -43,12 +52,34 @@ parseo.
 
 | Verbo | Significado | Default |
 |---|---|---|
+| Verbo | Significado | Default |
+|---|---|---|
 | `name` | id del goblin | generado |
 | `resources` | techo del goblin entero (`memory=`, `cpu=`, `workers=`) | — |
-| `notify` | canales de notificación (`email=x sms=y`) | — |
+| `dir <ruta\|.>` | cwd de los workers; `.` = cwd del instructor | pwd del instructor |
+| `frompath <nombre> [nombre…]` | nombres del PATH original que entran al goblin; `.` = heredarlo todo | `.` |
+| `service <nombre> {…}` | servicio de emisión (`bin`, `applet`, `params`) | built-ins |
 | `on_orphan` | muere el instructor: `keep\|kill\|freeze` | `keep` + notify |
 | `on_unborn` | falla el nacimiento: `keep\|kill\|freeze` | `kill` + log |
 | `on_headless` | muere el goblin con workers: `keep\|kill\|freeze` | `kill` |
+
+No hay verbo `notify` en el header: los servicios se declaran con `service` y
+se nombran en la regla con `then notify via <servicio>`.
+
+Los servicios reservados `default`, `file`, `desktop` y `terminal` no se
+pueden redefinir. Un `service` declara:
+
+```sh
+service nombre {
+  bin:comando,
+  applet:operacion,
+  params{ parametro-del-bin:nombre-en-notify-o-$VAR, ... }
+}
+```
+
+`params{a:b}` mapea `a` (parámetro del binario) a `b` (nombre usado en la
+regla o variable de entorno). Los secretos viajan como **nombre de variable**,
+nunca como valor en `notifications.jsonl`.
 
 `cpu` acepta decimales: `cpu=1.5` → `cpu.max = "150000 100000"`.
 
@@ -60,7 +91,9 @@ Declara un paso con nombre. Acepta `def` y `define`. Cuerpo:
 - **`labels k=v`**: se pasan al struct de fallo y como `GOBLIN_LABEL_<K>` en los hooks.
 - **Reglas:** `fail_when`, `abort_when`, `notify_when` (una de cada, opcional).
 - **`on_job_exit <cmd>`** / **`on_error <cmd>`**: hooks al cerrar con éxito/fallo.
-- **`on_exit kill|wait|keep`** y **`on_leftover term <segundos>`**.
+- **`on_leftover term <segundos>`**: cuánto espera el paso a que los procesos
+  restantes salgan con SIGTERM antes de matarlos. `on_exit` todavía no está
+  implementado y el parser lo rechaza explícitamente.
 
 ## `grun <paso> [k=v …] … nurg`
 
@@ -68,6 +101,10 @@ Bloque que bloquea hasta que terminan sus workers. El cuerpo se envía como un
 `submit` real al goblin; no corre inline. Las labels de `grun` sobreescriben las
 del `define`. Un `.gsh` sostiene **un solo goblin**: cada `grun` es un
 `step-N` con sus propios recursos, reglas y hooks.
+
+La espera por paso no tiene límite por defecto (los jobs largos son el caso
+normal). Para acotarla, exportá `GOBLIN_STEP_TIMEOUT` (por ejemplo `30m`).
+`summon` acepta además `--timeout`.
 
 ## Gramática de reglas
 
@@ -80,15 +117,17 @@ Sin precedencia implícita: `{}` es la única agrupación y los lógicos son
 - **Comparadores:** `gte`, `gt`, `lte`, `lt`, `eq`, `neq` con sufijos
   `K/M/G` (memoria) y `s/m/h` (tiempo).
 - **Lógicos:** `and`, `or`, `xor`, `not`.
-- **Acción:** `then notify via <canal> data=<valor>`; `data=log` inyecta el
-  `stderr_tail` del paso.
+- **Acción:** `then notify via <servicio> [to <valor>] [data <valor>]`, o
+  `then notify via {s1,s2} …` para varios servicios (se deduplican y se
+  entregan en orden). `to N` indexa desde 0 los `to:` del servicio.
+  `data=log` ≡ `data log` inyecta el `stderr_tail` del paso.
 
 Ejemplo:
 
 ```sh
 abort_when {and {gte failed_count 2} {match 'out of memory' in stderr}}
 fail_when {or {extreme} {gt time 2h}}
-notify_when {not {eq oom_count 0}} then notify via email data=log
+notify_when {not {eq oom_count 0}} then notify via mail to 0 data=log
 ```
 
 `extreme` es una heurística fija: dispara si ≥40% de los workers fallan de

@@ -27,3 +27,31 @@ func TestEmit(t *testing.T) {
 		t.Fatalf("event=%+v", got)
 	}
 }
+
+func TestEmitRotates(t *testing.T) {
+	old := notify.MaxFileBytes
+	notify.MaxFileBytes = 128
+	t.Cleanup(func() { notify.MaxFileBytes = old })
+
+	dir := t.TempDir()
+	for i := 0; i < 20; i++ {
+		if err := notify.Emit(dir, "email", "mensaje-largo-para-forzar-rotacion"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "goblin", "notifications.jsonl")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > notify.MaxFileBytes+256 {
+		t.Fatalf("archivo actual no rotó: %d bytes", info.Size())
+	}
+	backup, err := os.ReadFile(path + ".1")
+	if err != nil {
+		t.Fatalf("falta la rotación: %v", err)
+	}
+	if !bytes.Contains(backup, []byte(`"channel":"email"`)) {
+		t.Fatalf("backup=%q", backup)
+	}
+}

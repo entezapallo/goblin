@@ -1,6 +1,7 @@
 package gash
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -55,6 +56,9 @@ func (r *Runner) Run(s *Script) int {
 	if name == "" {
 		name = "gash-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	}
+	if data, err := json.Marshal(s.Header.Services); err == nil {
+		_ = os.Setenv("GOBLIN_NOTIFY_SERVICES", string(data))
+	}
 
 	session, err := summon.StartSession(summon.Config{
 		ID:             name,
@@ -68,7 +72,6 @@ func (r *Runner) Run(s *Script) int {
 		OrphanPolicy:   s.Header.Orphan,
 		UnbornPolicy:   s.Header.Unborn,
 		HeadlessPolicy: s.Header.Headless,
-		NotifyHook:     s.Header.Notify,
 	})
 	if err != nil {
 		fmt.Fprintf(stdio.Err, "gash: %v\n", err)
@@ -113,13 +116,14 @@ func (r *Runner) Run(s *Script) int {
 		}
 
 		resp, err := session.SubmitStep(gutils.Event{
-			Type:       "submit",
-			Cmd:        argv,
-			Labels:     labels,
-			Terms:      gutils.Terms{MemoryMB: def.MemoryMB, CPUCores: def.CPU, Workers: def.Workers},
-			Rules:      def.Rules,
-			OnComplete: def.OnComplete,
-			OnFail:     def.OnFail,
+			Type:            "submit",
+			Cmd:             argv,
+			Labels:          labels,
+			Terms:           gutils.Terms{MemoryMB: def.MemoryMB, CPUCores: def.CPU, Workers: def.Workers},
+			Rules:           def.Rules,
+			OnComplete:      def.OnComplete,
+			OnFail:          def.OnFail,
+			LeftoverSeconds: def.Leftover,
 		})
 		if err != nil {
 			fmt.Fprintf(stdio.Err, "gash: grun %s: %v\n", item.Step.Def, err)

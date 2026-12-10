@@ -1,15 +1,17 @@
 // Package gash es un frontend sobre ash: parsea el header declarativo,
 // los bloques define…let…tel y grun…nurg, y delega los cuerpos de shell al
-// intérprete ash real (349/349 en su suite). No modifica el parser de ash.
+// intérprete ash real. No modifica el parser de ash.
 package gash
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 
 	"goblin/pkg/contract"
+	"goblin/pkg/notify"
 )
 
 // Header declarativo del goblin, fijo al nacer.
@@ -18,7 +20,9 @@ type Header struct {
 	MemoryMB int
 	CPU      float64
 	Workers  int
-	Notify   string
+	Dir      string           // cwd de los workers; vacío = pwd del instructor
+	FromPath []string         // nombres del PATH original; "." = heredarlo todo
+	Services []notify.Service // servicios de emisión declarados en el header
 	Orphan   string
 	Unborn   string
 	Headless string
@@ -43,7 +47,6 @@ type Def struct {
 	Rules      []contract.RuleSpec
 	OnComplete string
 	OnFail     string
-	OnExit     string
 	Leftover   int
 }
 
@@ -82,6 +85,7 @@ func Parse(src string) (*Script, error) {
 	lines := strings.Split(src, "\n")
 
 	var shell []string
+	headerOpen := true
 	flushShell := func() {
 		if len(shell) == 0 {
 			return
@@ -99,12 +103,70 @@ func Parse(src string) (*Script, error) {
 		fields := strings.Fields(line)
 		switch {
 		case isHeaderVerb(fields[0]):
+			if !headerOpen {
+				return nil, fmt.Errorf("header %q después del cuerpo", fields[0])
+			}
 			flushShell()
 			if err := parseHeaderVerb(s, fields); err != nil {
 				return nil, fmt.Errorf("header: %w", err)
 			}
 
+		case fields[0] == "service":
+			if !headerOpen {
+				return nil, fmt.Errorf("header %q después del cuerpo", fields[0])
+			}
+			if len(fields) < 2 {
+				return nil, fmt.Errorf("service sin nombre")
+			}
+			name := fields[1]
+			if notify.IsReservedService(name) {
+				return nil, fmt.Errorf("service %q es reservado y no se puede redefinir", name)
+			}
+			for _, svc := range s.Header.Services {
+				if svc.Name == name {
+					return nil, fmt.Errorf("service duplicado: %s", name)
+				}
+			}
+			brace := strings.IndexByte(line, '{')
+			if brace < 0 {
+				return nil, fmt.Errorf("service %s: esperaba {", name)
+			}
+			depth := 1
+			var body []string
+			chunk := line[brace+1:]
+			for {
+				for j, r := range chunk {
+					switch r {
+					case '{':
+						depth++
+					case '}':
+						depth--
+						if depth == 0 {
+							chunk = chunk[:j]
+							break
+						}
+					}
+				}
+				if strings.TrimSpace(chunk) != "" {
+					body = append(body, chunk)
+				}
+				if depth == 0 {
+					break
+				}
+				i++
+				if i >= len(lines) {
+					return nil, fmt.Errorf("service %s sin }", name)
+				}
+				chunk = lines[i]
+			}
+			svc, err := decodeServiceBody(name, strings.Join(body, "\n"))
+			if err != nil {
+				return nil, err
+			}
+			s.Header.Services = append(s.Header.Services, svc)
+
 		case fields[0] == "define" || fields[0] == "def":
+			headerOpen = false
 			flushShell()
 			if len(fields) < 2 {
 				return nil, fmt.Errorf("define sin nombre")
@@ -114,9 +176,11 @@ func Parse(src string) (*Script, error) {
 			if i < len(lines) && strings.TrimSpace(lines[i]) == "let" {
 				i++
 			}
+			closed := false
 			for ; i < len(lines); i++ {
 				body := strings.TrimSpace(lines[i])
 				if body == "tel" {
+					closed = true
 					break
 				}
 				if body == "" || strings.HasPrefix(body, "#") {
@@ -126,9 +190,13 @@ func Parse(src string) (*Script, error) {
 					return nil, fmt.Errorf("define %s: %w", def.Name, err)
 				}
 			}
+			if !closed {
+				return nil, fmt.Errorf("define %s sin tel", def.Name)
+			}
 			s.Defs[def.Name] = def
 
 		case fields[0] == "grun":
+			headerOpen = false
 			flushShell()
 			if len(fields) < 2 {
 				return nil, fmt.Errorf("grun sin nombre de paso")
@@ -142,16 +210,22 @@ func Parse(src string) (*Script, error) {
 				step.Labels[k] = v
 			}
 			var body []string
+			closed := false
 			for i++; i < len(lines); i++ {
 				if strings.TrimSpace(lines[i]) == "nurg" {
+					closed = true
 					break
 				}
 				body = append(body, lines[i])
+			}
+			if !closed {
+				return nil, fmt.Errorf("grun %s sin nurg", step.Def)
 			}
 			step.Body = strings.Join(body, "\n") + "\n"
 			s.Items = append(s.Items, Item{Step: step})
 
 		default:
+			headerOpen = false
 			shell = append(shell, lines[i])
 		}
 	}
@@ -161,7 +235,7 @@ func Parse(src string) (*Script, error) {
 
 func isHeaderVerb(v string) bool {
 	switch v {
-	case "name", "resources", "notify", "on_orphan", "on_unborn", "on_headless":
+	case "name", "resources", "dir", "frompath", "notify", "on_orphan", "on_unborn", "on_headless":
 		return true
 	}
 	return false
@@ -173,6 +247,9 @@ func parseHeaderVerb(s *Script, f []string) error {
 		if len(f) < 2 {
 			return fmt.Errorf("name sin valor")
 		}
+		if strings.ContainsAny(f[1], "/.") {
+			return fmt.Errorf("name inválido %q: no puede contener / ni .", f[1])
+		}
 		s.Header.Name = f[1]
 	case "resources":
 		for _, kv := range f[1:] {
@@ -180,8 +257,26 @@ func parseHeaderVerb(s *Script, f []string) error {
 				return err
 			}
 		}
+	case "dir":
+		if len(f) != 2 {
+			return fmt.Errorf("dir espera una sola ruta")
+		}
+		if f[1] != "." && !strings.HasPrefix(f[1], "/") {
+			return fmt.Errorf("dir debe ser absoluto o .: %q", f[1])
+		}
+		s.Header.Dir = f[1]
+	case "frompath":
+		if len(f) < 2 {
+			return fmt.Errorf("frompath sin nombres")
+		}
+		for _, name := range f[1:] {
+			if name != "." && strings.ContainsAny(name, "/\\") {
+				return fmt.Errorf("frompath: nombre inválido %q", name)
+			}
+			s.Header.FromPath = append(s.Header.FromPath, name)
+		}
 	case "notify":
-		s.Header.Notify = strings.Join(f[1:], " ")
+		return fmt.Errorf("notify en el header ya no existe; declará service y usá then notify via <servicio>")
 	case "on_orphan", "on_unborn", "on_headless":
 		if len(f) < 2 {
 			return fmt.Errorf("%s sin valor", f[0])
@@ -229,42 +324,50 @@ func parseDefLine(d *Def, line string) error {
 	case "on_error":
 		d.OnFail = strings.Join(f[1:], " ")
 	case "on_exit":
-		if len(f) < 2 {
-			return fmt.Errorf("on_exit sin valor")
-		}
-		d.OnExit = f[1]
+		return fmt.Errorf("on_exit no está implementado; usá on_job_exit u on_error")
 	case "on_leftover":
-		if len(f) >= 3 && f[1] == "term" {
-			n, err := strconv.Atoi(f[2])
-			if err != nil {
-				return err
-			}
-			d.Leftover = n
+		if len(f) != 3 || f[1] != "term" {
+			return fmt.Errorf("on_leftover espera: term <segundos>")
 		}
+		n, err := strconv.Atoi(f[2])
+		if err != nil || n <= 0 {
+			return fmt.Errorf("on_leftover: segundos inválidos: %s", f[2])
+		}
+		d.Leftover = n
 	default:
 		return fmt.Errorf("directiva desconocida: %s", f[0])
 	}
 	return nil
 }
 
-// parseMemoryMB convierte 512, 2G o 1024K a megabytes.
+// parseMemoryMB convierte 512, 2G, 1.5G o 1024K a megabytes. Los valores
+// sub-MB se redondean hacia arriba para no convertir un límite explícito en
+// "sin límite" por un truncamiento a cero.
 func parseMemoryMB(v string) (int, error) {
-	mult := 1
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, fmt.Errorf("memory vacío")
+	}
+	mult := 1.0
 	num := v
 	switch {
 	case strings.HasSuffix(v, "G"), strings.HasSuffix(v, "g"):
 		mult, num = 1024, v[:len(v)-1]
 	case strings.HasSuffix(v, "K"), strings.HasSuffix(v, "k"):
-		mult, num = 0, v[:len(v)-1] // fracción de MB; se acepta como 0
+		mult, num = 1.0/1024.0, v[:len(v)-1]
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(num))
+	n, err := strconv.ParseFloat(strings.TrimSpace(num), 64)
 	if err != nil {
 		return 0, err
 	}
-	if mult == 0 {
-		return n / 1024, nil
+	if n <= 0 {
+		return 0, fmt.Errorf("memory debe ser mayor que cero: %s", v)
 	}
-	return n * mult, nil
+	mb := int(math.Ceil(n * mult))
+	if mb < 1 {
+		mb = 1
+	}
+	return mb, nil
 }
 
 func applyResource(mem *int, cpu *float64, workers *int, kv string) error {
@@ -367,21 +470,63 @@ func parseRule(line string) (contract.RuleSpec, error) {
 	spec.Expr = e
 	setLegacyFields(&spec, e)
 
-	// `then notify via <canal> [data=<valor>]` se traduce a datos para
-	// pkg/notify, no a un comando shell.
+	// `then notify via <servicio|{s1,s2}> [to <valor>] [data <valor>]`
+	// se traduce a datos para pkg/notify, no a un comando shell.
 	if idx := strings.Index(line, " then "); idx >= 0 {
 		clause := strings.Fields(strings.TrimSpace(line[idx+len(" then "):]))
-		for i, tok := range clause {
-			if tok == "via" && i+1 < len(clause) {
-				spec.Channel = clause[i+1]
-			}
-			if strings.HasPrefix(tok, "data=") {
+		for i := 0; i < len(clause); i++ {
+			tok := clause[i]
+			switch {
+			case tok == "via":
+				if i+1 >= len(clause) {
+					return spec, fmt.Errorf("via sin servicio")
+				}
+				i++
+				if strings.HasPrefix(clause[i], "{") {
+					var names []string
+					for ; i < len(clause); i++ {
+						name := strings.Trim(clause[i], "{},")
+						if name != "" {
+							names = append(names, name)
+						}
+						if strings.Contains(clause[i], "}") {
+							break
+						}
+					}
+					spec.Services = dedupeStrings(names)
+				} else {
+					spec.Services = []string{strings.Trim(clause[i], ",")}
+				}
+				if len(spec.Services) > 0 {
+					spec.Channel = spec.Services[0]
+				}
+			case tok == "to" && i+1 < len(clause):
+				i++
+				spec.To = clause[i]
+			case strings.HasPrefix(tok, "to="):
+				spec.To = strings.TrimPrefix(tok, "to=")
+			case tok == "data" && i+1 < len(clause):
+				i++
+				spec.Data = clause[i]
+			case strings.HasPrefix(tok, "data="):
 				spec.Data = strings.TrimPrefix(tok, "data=")
 			}
 		}
-		if spec.Channel == "" && len(clause) > 0 {
-			spec.Channel = clause[0]
-		}
+	}
+	if len(spec.Services) == 0 && spec.Channel != "" {
+		spec.Services = []string{spec.Channel}
 	}
 	return spec, nil
+}
+
+func dedupeStrings(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
