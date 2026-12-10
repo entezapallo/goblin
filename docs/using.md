@@ -70,7 +70,10 @@ Los servicios se declaran en el header (`service name {bin, applet, params}`)
 y se nombran en la regla (`then notify via mail to 0 data=log`). Los secretos
 se pasan como nombres de variable ($VAR), nunca como valores en el archivo.
 `raven` es solo el tubo que ejecuta esas primitivas con timeout, reintentos y
-un state file; `raven serve` corre como daemon de usuario.
+un state file; `raven serve` corre como daemon de usuario. Las primitivas
+`shoutrrr` no invocan ningún binario: las entrega en proceso el middleware
+de red interno (fork podado de shoutrrr en `internal/shoutrrr/`), y el medio
+lo fija el esquema de la URL (`smtp://…`, `teams://…`, …).
 
 ## Historial y debug
 

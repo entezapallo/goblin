@@ -81,6 +81,14 @@ service nombre {
 regla o variable de entorno). Los secretos viajan como **nombre de variable**,
 nunca como valor en `notifications.jsonl`.
 
+`bin:shoutrrr` es especial: no nombra un binario sino el middleware de red
+interno de `raven`, que entrega en proceso. El medio lo fija el esquema de
+la `url` en params (`smtp`, `teams`, `slack`, `telegram`, `discord`,
+`mattermost`, `zulip`, `ntfy`, `pushover`, `generic`; default
+`$SHOUTRRR_URL`), con `title` opcional. El `applet:` declarado (p. ej. el
+histórico `smtp`) se acepta por compatibilidad pero no participa; los `to:`
+siguen indexando destinatarios con `notify … to N`.
+
 `cpu` acepta decimales: `cpu=1.5` → `cpu.max = "150000 100000"`.
 
 ## `define … let … tel`

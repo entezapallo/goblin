@@ -88,7 +88,7 @@ El historial global está en `~/.local/share/goblin/history.jsonl`.
 ## Verificar que todo funciona
 
 ```bash
-go test -p 1 ./...  # todos los paquetes, incluye tests con cgroupfs real
+make test           # todos los paquetes con tag yq_nolua, incluye tests con cgroupfs real
 make test-gg        # create → limit → freeze → kill → sweep
 gg discover         # o ./scripts/gg discover, desde el repo
 summon -- sh -c 'echo hola'

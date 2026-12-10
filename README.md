@@ -79,7 +79,7 @@ También está `scripts/gg`, el superset de cgroups v2 (`discover`, `create`, `l
 ## Verificación
 
 ```bash
-go test -p 1 ./...  # todos los paquetes (serializado: los tests anidan go build)
+make test           # todos los paquetes con tag yq_nolua (serializado: los tests anidan go build)
 make test-gg        # prueba end-to-end contra cgroupfs real
 ```
 
@@ -87,4 +87,4 @@ Requiere Linux con cgroup v2 delegado al usuario (`cpu memory pids` en `cgroup.s
 
 ## Licencia
 
-MIT (heredada del fork de `go-busybox`).
+MIT (heredada del fork de `go-busybox`; el fork interno de `shoutrrr` conserva su licencia MIT en `internal/shoutrrr/LICENSE.md`).

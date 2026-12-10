@@ -56,7 +56,9 @@ Al EOF del pipe aplica `GOBLIN_HEADLESS`: `kill`→SIGKILL (default),
 ## `raven`
 
 Escribe en `$XDG_RUNTIME_DIR/goblin/notifications.jsonl` y, como daemon,
-ejecuta las primitivas de emisión ya resueltas por `gash`/`goblin`.
+ejecuta las primitivas de emisión ya resueltas por `gash`/`goblin`: las
+`exec` como procesos y las `shoutrrr` en proceso vía su middleware de red
+interno (ver la sección siguiente).
 
 ```bash
 raven emit email 'job terminado'   # notificación local (primitiva file)
@@ -75,8 +77,8 @@ declarados con `bin:shoutrrr` en el header (`smtp`, `teams`, `slack`,
 `telegram`, `discord`, `mattermost`, `zulip`, `ntfy`, `pushover`, `generic`).
 El medio lo fija el esquema de la URL (`$MAIL_URL`); no hay CLI de shoutrrr
 ni applet en `grimoire`. Las primitivas viajan en el JSONL como
-`{"kind":"shoutrrr","url":"$MAIL_URL",…}` y raven expanden las variables y
-entregan con su timeout/reintentos.
+`{"kind":"shoutrrr","url":"$MAIL_URL",…}` y raven expande las variables y
+entrega con su timeout/reintentos.
 
 `yq` es un **applet embedded de `grimoire`** sobre `yqlib`: se despacha con
 `grimoire yq …` o por su symlink, y está disponible por nombre en el PATH

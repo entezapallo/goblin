@@ -122,6 +122,13 @@ al goblin, para que la política medie cada acción. Es el modelo híbrido.
   es el daemon (nace con el script, muere con él). El estado son archivos:
   cgroupfs + manifiestos JSON.
 - **`raven` es una CLI, no un servicio:** escribe `notifications.jsonl`.
+  En modo `raven serve` actúa de despachador efímero: ejecuta las primitivas
+  ya resueltas, con reintentos y state en disco.
+- **Sin binarios externos:** el subsistema se compila entero desde este repo.
+  `yq` es un applet embedded de `grimoire` sobre `yqlib` (todos los formatos
+  menos lua, con el tag `yq_nolua`), y la entrega de red va por un hard fork
+  podado de `shoutrrr` adentro de `raven` (`internal/shoutrrr/`): ni CLI de
+  cobra, ni completions de shell, ni instalación por red en el `Makefile`.
 - **Garantía dura por pipe, no por `Pdeathsig`:** ver arriba.
 - **Linux-only por diseño:** el backend de contención es cgroupfs (`cgroup.kill`,
   `cgroup.freeze`, `cpu.max`, `memory.peak`) y el muestreo lee `/proc`. No hay
