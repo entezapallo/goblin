@@ -131,33 +131,30 @@ func Parse(src string) (*Script, error) {
 			if brace < 0 {
 				return nil, fmt.Errorf("service %s: esperaba {", name)
 			}
-			depth := 1
+			if rest := strings.TrimSpace(line[brace+1:]); rest != "" {
+				return nil, fmt.Errorf("service %s: el cuerpo YAML va en las líneas siguientes, no en la misma línea que {", name)
+			}
 			var body []string
-			chunk := line[brace+1:]
-			for {
-				for j, r := range chunk {
-					switch r {
-					case '{':
-						depth++
-					case '}':
-						depth--
-						if depth == 0 {
-							chunk = chunk[:j]
-							break
-						}
+			closed := false
+			bodyIndent := -1
+			for i++; i < len(lines); i++ {
+				raw := lines[i]
+				if strings.TrimSpace(raw) == "}" {
+					indent := len(raw) - len(strings.TrimLeft(raw, " \t"))
+					// Un `}` dentro de un block scalar (más indentado que el
+					// cuerpo) es contenido, no el cierre del bloque.
+					if bodyIndent < 0 || indent <= bodyIndent {
+						closed = true
+						break
 					}
 				}
-				if strings.TrimSpace(chunk) != "" {
-					body = append(body, chunk)
+				if bodyIndent < 0 && strings.TrimSpace(raw) != "" {
+					bodyIndent = len(raw) - len(strings.TrimLeft(raw, " \t"))
 				}
-				if depth == 0 {
-					break
-				}
-				i++
-				if i >= len(lines) {
-					return nil, fmt.Errorf("service %s sin }", name)
-				}
-				chunk = lines[i]
+				body = append(body, raw)
+			}
+			if !closed {
+				return nil, fmt.Errorf("service %s sin }", name)
 			}
 			svc, err := decodeServiceBody(name, strings.Join(body, "\n"))
 			if err != nil {

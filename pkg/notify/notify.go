@@ -1,5 +1,7 @@
-// Package notify es el canal de salida de notify_when: un archivo JSONL
-// local, observable con cat, sin red ni credenciales. No es un daemon.
+// Package notify define el evento de salida de notify_when y el canal JSONL
+// que lo transporta: el productor escribe eventos con primitivas ya resueltas
+// y raven las entrega (archivo local, exec o red). El paquete en sí no abre
+// red ni corre como daemon.
 package notify
 
 import (
@@ -7,10 +9,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+// ShoutrrrSchemes son los medios que entiende el middleware de red de raven.
+// La lista vive acá (liviana) para que el productor valide la URL sin
+// arrastrar los senders; internal/shoutrrr tiene un test de drift.
+var ShoutrrrSchemes = []string{
+	"discord", "generic", "mattermost", "ntfy", "pushover",
+	"slack", "smtp", "teams", "telegram", "zulip",
+}
+
+// IsShoutrrrScheme indica si el esquema pertenece al middleware.
+func IsShoutrrrScheme(scheme string) bool {
+	for _, s := range ShoutrrrSchemes {
+		if strings.EqualFold(scheme, s) {
+			return true
+		}
+	}
+	return false
+}
 
 // BuiltinServices son los servicios que existen aunque el script no los
 // declare. Se compilan a primitivas en pkg/emit.
@@ -55,9 +76,49 @@ type Service struct {
 	Params []Param `json:"params,omitempty"`
 }
 
+// Values devuelve todos los valores de un parámetro, en el orden declarado.
+func (s Service) Values(key string) []string {
+	var out []string
+	for _, p := range s.Params {
+		if strings.EqualFold(p.Key, key) {
+			out = append(out, p.Value)
+		}
+	}
+	return out
+}
+
+// First devuelve el primer valor de un parámetro, o "".
+func (s Service) First(key string) string {
+	for _, p := range s.Params {
+		if strings.EqualFold(p.Key, key) {
+			return p.Value
+		}
+	}
+	return ""
+}
+
+// Recipients es la lista de destinatarios resueltos de una primitiva.
+// Acepta tanto una lista como el string de la versión anterior del JSONL:
+// un evento viejo no se descarta por incompatibilidad de formato.
+type Recipients []string
+
+func (r *Recipients) UnmarshalJSON(data []byte) error {
+	var list []string
+	if err := json.Unmarshal(data, &list); err == nil {
+		*r = list
+		return nil
+	}
+	var one string
+	if err := json.Unmarshal(data, &one); err != nil {
+		return err
+	}
+	*r = []string{one}
+	return nil
+}
+
 // EmitSpec es la primitiva de salida que raven ejecuta sin interpretarla.
 // Kind es "file" (ya está en el JSONL), "exec" (un argv) o "shoutrrr" (el
-// middleware de red interno entrega al medio que identifica URL).
+// adapter de red entrega al medio que identifica URL).
 type EmitSpec struct {
 	Kind    string            `json:"kind"`
 	Argv    []string          `json:"argv,omitempty"`
@@ -65,8 +126,9 @@ type EmitSpec struct {
 	Title   string            `json:"title,omitempty"`
 	Stdin   string            `json:"stdin,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
+	Params  map[string]string `json:"params,omitempty"`
 	Service string            `json:"service,omitempty"`
-	To      string            `json:"to,omitempty"`
+	To      Recipients        `json:"to,omitempty"`
 }
 
 // Event es una línea de notifications.jsonl.

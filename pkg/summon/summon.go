@@ -38,6 +38,9 @@ type Config struct {
 	HeadlessPolicy string
 	NotifyHook     string
 	Leftover       int
+	// Services son los servicios de notificación del header de gash. Se
+	// pasan al goblin por entorno del hijo, no por os.Setenv del proceso.
+	Services []notify.Service
 	// StepTimeout limita cuánto espera WaitClosed a que un paso cierre.
 	// Cero (el default) espera sin límite: un job de horas no debe morir
 	// por un timeout arbitrario del launcher. Se puede fijar con
@@ -103,6 +106,18 @@ func (c Config) env(base string) []string {
 		e = append(e, "GOBLIN_CGROUP="+base)
 	}
 	return e
+}
+
+// withoutEnv devuelve env sin las entradas de key.
+func withoutEnv(env []string, key string) []string {
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		if strings.HasPrefix(e, key+"=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func (c Config) gg(args ...string) (string, error) {
@@ -236,7 +251,9 @@ func StartSession(cfg Config) (session *Session, err error) {
 
 	args := []string{cfg.ID, socket, cgroup, deathFD, strconv.Itoa(os.Getpid()), cfg.GGPath}
 	goblin := exec.Command(cfg.GoblinBin, args...) // #nosec G204
-	goblin.Env = append(cfg.env(""),
+	// Se quita cualquier valor heredado: getenv devolvería el primero y un
+	// goblin anidado podría ver los servicios del goblin exterior.
+	goblin.Env = append(withoutEnv(cfg.env(""), "GOBLIN_NOTIFY_SERVICES"),
 		"GOBLIN_ORPHAN="+cfg.OrphanPolicy,
 		"GOBLIN_HEADLESS="+cfg.HeadlessPolicy,
 		"GOBLIN_NOTIFY="+cfg.NotifyHook,
@@ -245,6 +262,11 @@ func StartSession(cfg Config) (session *Session, err error) {
 		"GOBLIN_LEFTOVER="+strconv.Itoa(cfg.Leftover),
 		"GOBLIN_GUARD="+cfg.GuardBin,
 	)
+	if len(cfg.Services) > 0 {
+		if data, err := json.Marshal(cfg.Services); err == nil {
+			goblin.Env = append(goblin.Env, "GOBLIN_NOTIFY_SERVICES="+string(data))
+		}
+	}
 	if !cfg.Detach {
 		goblin.ExtraFiles = []*os.File{readEnd}
 	}

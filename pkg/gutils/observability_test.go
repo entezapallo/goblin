@@ -13,6 +13,7 @@ import (
 
 	"goblin/pkg/contract"
 	"goblin/pkg/gutils"
+	"goblin/pkg/notify"
 )
 
 // Cubre notify_when con canal, labels en hooks, struct de fallo con
@@ -65,6 +66,7 @@ func TestObservability(t *testing.T) {
 		ID: id, SocketPath: socket, CGroupPath: filepath.Join(base, id),
 		DeathPipeFD: int(readEnd.Fd()), OwnerPID: os.Getpid(),
 		GGPath: gg, GuardBin: guard, RuntimeDir: runtimeDir,
+		Services: []notify.Service{{Name: "email", Applet: "file"}},
 	}
 	done := make(chan error, 1)
 	go func() { done <- gutils.Run(cfg) }()

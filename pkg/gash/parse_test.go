@@ -1,6 +1,7 @@
 package gash_test
 
 import (
+	"strings"
 	"testing"
 
 	"goblin/pkg/contract"
@@ -13,9 +14,12 @@ dir /tmp/gash-demo
 frompath mi-herramienta
 
 service mail {
-  bin:shoutrrr,
-  applet:smtp,
-  params{ url:$MAIL_URL, to:a@b.c, to:x@y.z }
+  bin: shoutrrr
+  params:
+    url: $MAIL_URL
+    to:
+      - a@b.c
+      - x@y.z
 }
 
 on_orphan kill
@@ -53,7 +57,7 @@ func TestParse(t *testing.T) {
 		t.Fatalf("path config=%+v %+v", s.Header.Dir, s.Header.FromPath)
 	}
 	if len(s.Header.Services) != 1 || s.Header.Services[0].Bin != "shoutrrr" ||
-		s.Header.Services[0].Applet != "smtp" || len(s.Header.Services[0].Params) != 3 {
+		s.Header.Services[0].Applet != "default" || len(s.Header.Services[0].Params) != 3 {
 		t.Fatalf("services=%+v", s.Header.Services)
 	}
 	def := s.Defs["align"]
@@ -190,14 +194,58 @@ func TestParseRejectsNotifyHeaderAndReservedService(t *testing.T) {
 	if _, err := gash.Parse("notify email=a@b.c\n"); err == nil {
 		t.Fatal("notify en el header aceptado")
 	}
-	if _, err := gash.Parse("service desktop {bin:sh, applet:notify}\n"); err == nil {
+	if _, err := gash.Parse("service desktop {\n  bin: sh\n  applet: notify\n}\n"); err == nil {
 		t.Fatal("redefinición de servicio reservado aceptada")
 	}
 }
 
 func TestParseServiceNeedsApplet(t *testing.T) {
-	src := "service custom {bin:curl}\n"
+	src := "service custom {\n  bin: curl\n}\n"
 	if _, err := gash.Parse(src); err != nil {
 		t.Fatalf("applet por defecto: %v", err)
+	}
+}
+
+func TestParseServiceYAMLValues(t *testing.T) {
+	src := `service mail {
+  bin: shoutrrr
+  params:
+    url: $MAIL_URL
+    title: "Hola, mundo: #1"
+    to: [a@b.c, x@y.z]
+}
+`
+	s, err := gash.Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := s.Header.Services[0]
+	if svc.Bin != "shoutrrr" || len(svc.Params) != 4 {
+		t.Fatalf("service=%+v", svc)
+	}
+	if got := svc.Params[1]; got.Key != "title" || got.Value != "Hola, mundo: #1" {
+		t.Fatalf("title=%+v", got)
+	}
+	if svc.Params[2].Value != "a@b.c" || svc.Params[3].Value != "x@y.z" {
+		t.Fatalf("to=%+v", svc.Params[2:])
+	}
+}
+
+func TestParseServiceBlockScalarKeepsBrace(t *testing.T) {
+	src := "service mail {\n  bin: shoutrrr\n  params:\n    url: $MAIL_URL\n    title: |\n      linea\n      }\n}\n"
+	s, err := gash.Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	title := s.Header.Services[0].First("title")
+	if !strings.Contains(title, "}") || !strings.Contains(title, "linea") {
+		t.Fatalf("title=%q", title)
+	}
+}
+
+func TestParseServiceRejectsLegacySyntax(t *testing.T) {
+	_, err := gash.Parse("service mail {\n  bin:shoutrrr,\n  applet:smtp,\n  params{ url:$MAIL_URL }\n}\n")
+	if err == nil || !strings.Contains(err.Error(), "sintaxis vieja") {
+		t.Fatalf("err=%v", err)
 	}
 }

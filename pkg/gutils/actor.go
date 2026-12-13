@@ -222,7 +222,11 @@ func (a *actor) emit(e contract.Effect) {
 			services = append(services, svc)
 		}
 	}
-	primitives := emit.Compile(services, e, data)
+	primitives, err := emit.Compile(services, e, data)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "goblin: notify: %v\n", err)
+		return
+	}
 	channel := e.Channel
 	if channel == "" && len(primitives) > 0 {
 		channel = primitives[0].Service

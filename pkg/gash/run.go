@@ -1,7 +1,6 @@
 package gash
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,6 +8,7 @@ import (
 
 	"goblin/pkg/applets/ash"
 	"goblin/pkg/core"
+	"goblin/pkg/emit"
 	"goblin/pkg/gutils"
 	"goblin/pkg/summon"
 )
@@ -56,8 +56,11 @@ func (r *Runner) Run(s *Script) int {
 	if name == "" {
 		name = "gash-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	}
-	if data, err := json.Marshal(s.Header.Services); err == nil {
-		_ = os.Setenv("GOBLIN_NOTIFY_SERVICES", string(data))
+	// Los servicios se validan antes de nacer el goblin: un header roto falla
+	// acá, no a mitad de un paso cuando dispara la regla.
+	if err := emit.Validate(s.Header.Services); err != nil {
+		fmt.Fprintf(stdio.Err, "gash: %v\n", err)
+		return core.ExitFailure
 	}
 
 	session, err := summon.StartSession(summon.Config{
@@ -72,6 +75,7 @@ func (r *Runner) Run(s *Script) int {
 		OrphanPolicy:   s.Header.Orphan,
 		UnbornPolicy:   s.Header.Unborn,
 		HeadlessPolicy: s.Header.Headless,
+		Services:       s.Header.Services,
 	})
 	if err != nil {
 		fmt.Fprintf(stdio.Err, "gash: %v\n", err)

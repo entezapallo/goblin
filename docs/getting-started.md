@@ -30,8 +30,8 @@ make install        # ~/.local/bin + gg + symlinks de grimoire
 Además de los 7 binarios, `make install` copia `scripts/gg` como `gg` y crea
 los symlinks de todos los applets de `grimoire` (incluido `yq`, embedded sobre
 `yqlib`) y de los verbos de contrato (`goblinlist`, etc.). No se instala
-ningún binario externo: `shoutrrr` vive adentro de `raven` como middleware de
-red. Al final corre un smoke contra lo instalado.
+ningún binario externo: `shoutrrr` es una dependencia Go compilada adentro de
+`raven` como adapter de red. Al final corre un smoke contra lo instalado.
 
 Si `~/.local/bin` no está en tu `PATH`, agregalo.
 

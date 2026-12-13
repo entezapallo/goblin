@@ -28,6 +28,22 @@ func TestEmit(t *testing.T) {
 	}
 }
 
+func TestEmitSpecAcceptsLegacyTo(t *testing.T) {
+	var p notify.EmitSpec
+	if err := json.Unmarshal([]byte(`{"kind":"exec","to":"a@b.c"}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.To) != 1 || p.To[0] != "a@b.c" {
+		t.Fatalf("to=%v", p.To)
+	}
+	if err := json.Unmarshal([]byte(`{"kind":"exec","to":["a@b.c","x@y.z"]}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.To) != 2 {
+		t.Fatalf("to=%v", p.To)
+	}
+}
+
 func TestEmitRotates(t *testing.T) {
 	old := notify.MaxFileBytes
 	notify.MaxFileBytes = 128

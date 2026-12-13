@@ -9,9 +9,10 @@ dir .
 frompath samtools
 
 service mail {
-  bin:shoutrrr,
-  applet:smtp,
-  params{ url:$MAIL_URL, to:yo@example.com }
+  bin: shoutrrr
+  params:
+    url: $MAIL_URL
+    title: "Pipeline terminado"
 }
 
 def map
@@ -66,14 +67,16 @@ las primitivas que `raven serve` debe ejecutar:
 {"ts":"2026-11-17T12:00:00Z","id":"...","channel":"mail","data":"alerta","emits":[{"kind":"shoutrrr","service":"mail","url":"$MAIL_URL","stdin":"alerta"}]}
 ```
 
-Los servicios se declaran en el header (`service name {bin, applet, params}`)
-y se nombran en la regla (`then notify via mail to 0 data=log`). Los secretos
-se pasan como nombres de variable ($VAR), nunca como valores en el archivo.
-`raven` es solo el tubo que ejecuta esas primitivas con timeout, reintentos y
-un state file; `raven serve` corre como daemon de usuario. Las primitivas
-`shoutrrr` no invocan ningún binario: las entrega en proceso el middleware
-de red interno (fork podado de shoutrrr en `internal/shoutrrr/`), y el medio
-lo fija el esquema de la URL (`smtp://…`, `teams://…`, …).
+Los servicios se declaran en el header (`service name {bin, applet, params}`,
+con el cuerpo en YAML) y se nombran en la regla
+(`then notify via mail data=log`). Los secretos se pasan como nombres de
+variable ($VAR), nunca como valores en el archivo: `raven serve` debe arrancar
+con esas variables en su entorno. `raven` ejecuta las primitivas con timeout,
+reintentos por emisión y un state file; `raven serve` corre como daemon de
+usuario. Las primitivas `shoutrrr` no invocan ningún binario: las entrega en
+proceso el adapter sobre `github.com/nicholas-fedor/shoutrrr`
+(`internal/shoutrrr/`), y el medio lo fija el esquema de la URL
+(`smtp://…`, `teams://…`, …).
 
 ## Historial y debug
 

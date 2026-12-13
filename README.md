@@ -61,7 +61,7 @@ orb                 # TUI: j/k, p/r/x, ?, q
 | `summon` | Crea el goblin, entrega el job y espera |
 | `goblin` | Daemon efímero del contrato (uno por script) |
 | `gguard` | Supervisor de liveness por worker |
-| `raven` | Cola y despachador de notificaciones (`raven serve`); la entrega de red va por un fork interno podado de shoutrrr |
+| `raven` | Cola y despachador de notificaciones (`raven serve`); la entrega de red va por un adapter interno sobre el módulo shoutrrr |
 | `orb` | TUI estilo `btm` para observar y actuar |
 | `grimoire` | Los applets del fork (multi-call), incluido `yq` embedded: procesador de formatos (yaml/json/toml/xml/csv/…) sobre `yqlib` para expresiones en los `.gsh` (sin lua) |
 
@@ -87,4 +87,4 @@ Requiere Linux con cgroup v2 delegado al usuario (`cpu memory pids` en `cgroup.s
 
 ## Licencia
 
-MIT (heredada del fork de `go-busybox`; el fork interno de `shoutrrr` conserva su licencia MIT en `internal/shoutrrr/LICENSE.md`).
+MIT (heredada del fork de `go-busybox`; `shoutrrr` se usa como dependencia MIT vía `go.mod`).

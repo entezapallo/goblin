@@ -126,9 +126,10 @@ al goblin, para que la política medie cada acción. Es el modelo híbrido.
   ya resueltas, con reintentos y state en disco.
 - **Sin binarios externos:** el subsistema se compila entero desde este repo.
   `yq` es un applet embedded de `grimoire` sobre `yqlib` (todos los formatos
-  menos lua, con el tag `yq_nolua`), y la entrega de red va por un hard fork
-  podado de `shoutrrr` adentro de `raven` (`internal/shoutrrr/`): ni CLI de
-  cobra, ni completions de shell, ni instalación por red en el `Makefile`.
+  menos lua, con el tag `yq_nolua`), y la entrega de red va por un adapter
+  chico sobre el módulo `shoutrrr` dentro de `raven` (`internal/shoutrrr/`):
+  se importan sólo los servicios usados, sin router ni CLI de cobra, sin
+  completions de shell y sin instalación por red en el `Makefile`.
 - **Garantía dura por pipe, no por `Pdeathsig`:** ver arriba.
 - **Linux-only por diseño:** el backend de contención es cgroupfs (`cgroup.kill`,
   `cgroup.freeze`, `cpu.max`, `memory.peak`) y el muestreo lee `/proc`. No hay

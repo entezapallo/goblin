@@ -31,6 +31,25 @@ func TestRunYqJSONOutput(t *testing.T) {
 	}
 }
 
+func TestRunYqJSONOutputEqualsForm(t *testing.T) {
+	out, _, code := runYq(t, "a: 1\n", "-o=json", ".")
+	if code != 0 || !strings.Contains(out, `"a": 1`) {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
+
+func TestRunYqAutoOutputFollowsExtension(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "doc.json")
+	if err := os.WriteFile(path, []byte(`{"a": 1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, errb, code := runYq(t, "", ".", path)
+	if code != 0 || !strings.Contains(out, `"a": 1`) {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
 func TestRunYqComplexExpression(t *testing.T) {
 	out, errb, code := runYq(t, "items:\n  - name: x\n    ok: true\n  - name: y\n    ok: false\n", `.items[] | select(.ok) | .name`)
 	if code != 0 || strings.TrimSpace(out) != "x" {

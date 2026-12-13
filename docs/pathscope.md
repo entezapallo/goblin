@@ -33,9 +33,10 @@ Los archivos `path.json` antiguos todavía aceptan:
 `raven` es **core opcional**: se materializa si está; si no, avisa por
 stderr y `gash` sigue. `gg` es el único obligatorio. `yq` es un applet más
 del registry de `grimoire` (embedded sobre `yqlib`): se symlinkea como el
-resto. `shoutrrr` ya no se materializa en el PATH privado: es el middleware
-de red interno de `raven`; si un script lo necesita como comando propio, lo
-declara con `frompath shoutrrr` usando el del PATH original.
+resto. `shoutrrr` ya no se materializa en el PATH privado: es el adapter de
+red interno de `raven` (dependencia Go); si un script lo necesita como
+comando propio, lo declara con `frompath shoutrrr` usando el del PATH
+original.
 
 - `include`: nombres **adicionales** al core. El core (`gg`, `sh`, binarios
   propios, las dependencias de `gg` y las utilidades POSIX habituales:

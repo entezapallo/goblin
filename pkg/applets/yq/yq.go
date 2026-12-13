@@ -12,7 +12,6 @@
 package yq
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -25,9 +24,9 @@ import (
 )
 
 const usage = "uso: yq [flags] expresión [archivo...]\n" +
-	"  -o, --output-format formato   salida (default yaml)\n" +
+	"  -o, --output-format formato   salida (default auto: por extensión; stdin yaml)\n" +
 	"  -p, --input-format formato    entrada (default: por extensión; stdin yaml)\n" +
-	"  -i, --in-place                escribir sobre el archivo de entrada\n" +
+	"  -i, --in-place                escribir sobre el archivo de entrada (atómico)\n" +
 	"  -n, --null-input              evaluar sobre un nodo nulo, sin leer entrada\n" +
 	"      --version                 versión embebida\n"
 
@@ -64,13 +63,12 @@ func Run(stdio *core.Stdio, args []string) int {
 		}
 	}
 
-	encoder, err := makeEncoder(opts.outFormat)
-	if err != nil {
-		stdio.Errorf("yq: %v\n", err)
-		return core.ExitFailure
-	}
-
 	if opts.nullInput {
+		encoder, err := makeEncoder(resolveOutFormat(opts.outFormat, "-"))
+		if err != nil {
+			stdio.Errorf("yq: %v\n", err)
+			return core.ExitFailure
+		}
 		printer := yqlib.NewPrinter(encoder, yqlib.NewSinglePrinterWriter(stdio.Out))
 		if err := yqlib.NewStreamEvaluator().EvaluateNew(expr, printer); err != nil {
 			stdio.Errorf("yq: %v\n", err)
@@ -87,7 +85,7 @@ func Run(stdio *core.Stdio, args []string) int {
 	}
 
 	for _, file := range files {
-		if err := evalOne(stdio, opts, file, node, encoder); err != nil {
+		if err := evalOne(stdio, opts, file, node); err != nil {
 			stdio.Errorf("yq: %s: %v\n", file, err)
 			return core.ExitFailure
 		}
@@ -95,8 +93,18 @@ func Run(stdio *core.Stdio, args []string) int {
 	return core.ExitSuccess
 }
 
+// resolveOutFormat resuelve `auto` como upstream: el formato de salida sigue
+// la extensión del archivo de entrada; stdin (y lo desconocido) es YAML.
+func resolveOutFormat(name, filename string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "auto", "a":
+		return formatFromExtension(filename)
+	}
+	return name
+}
+
 func parseArgs(stdio *core.Stdio, args []string) (options, []string, int) {
-	opts := options{outFormat: "yaml"}
+	opts := options{outFormat: "auto"}
 	var pos []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -129,6 +137,8 @@ func parseArgs(stdio *core.Stdio, args []string) (options, []string, int) {
 			opts.outFormat = v
 		case strings.HasPrefix(arg, "--output-format="):
 			opts.outFormat = strings.TrimPrefix(arg, "--output-format=")
+		case strings.HasPrefix(arg, "-o="):
+			opts.outFormat = strings.TrimPrefix(arg, "-o=")
 		case strings.HasPrefix(arg, "-o"):
 			opts.outFormat = strings.TrimPrefix(arg, "-o")
 		case arg == "-p" || arg == "--input-format":
@@ -139,6 +149,8 @@ func parseArgs(stdio *core.Stdio, args []string) (options, []string, int) {
 			opts.inFormat = v
 		case strings.HasPrefix(arg, "--input-format="):
 			opts.inFormat = strings.TrimPrefix(arg, "--input-format=")
+		case strings.HasPrefix(arg, "-p="):
+			opts.inFormat = strings.TrimPrefix(arg, "-p=")
 		case strings.HasPrefix(arg, "-p"):
 			opts.inFormat = strings.TrimPrefix(arg, "-p")
 		case strings.HasPrefix(arg, "-") && arg != "-" && !strings.HasPrefix(arg, "--"):
@@ -246,23 +258,39 @@ func formatFromExtension(filename string) string {
 	}
 }
 
-func evalOne(stdio *core.Stdio, opts options, filename string, node *yqlib.ExpressionNode, encoder yqlib.Encoder) error {
+func evalOne(stdio *core.Stdio, opts options, filename string, node *yqlib.ExpressionNode) (err error) {
 	decoder, err := makeDecoder(opts, filename)
+	if err != nil {
+		return err
+	}
+	encoder, err := makeEncoder(resolveOutFormat(opts.outFormat, filename))
 	if err != nil {
 		return err
 	}
 
 	var out io.Writer = stdio.Out
-	var buf bytes.Buffer
 	if opts.inPlace {
 		if filename == "-" {
 			return fmt.Errorf("-i requiere un archivo, no stdin")
 		}
-		out = &buf
+		// Mismo handler que el CLI upstream: escribe a un temporal y
+		// renombra al final, preservando modo y symlinks.
+		handler := yqlib.NewWriteInPlaceHandler(filename)
+		tmp, err := handler.CreateTempFile()
+		if err != nil {
+			return err
+		}
+		out = tmp
+		ok := false
+		defer func() {
+			if ferr := handler.FinishWriteInPlace(ok); err == nil {
+				err = ferr
+			}
+		}()
+		defer func() { ok = err == nil }()
 	}
 
 	var reader io.Reader
-	var closer io.Closer
 	if filename == "-" {
 		reader = stdio.In
 	} else {
@@ -271,22 +299,10 @@ func evalOne(stdio *core.Stdio, opts options, filename string, node *yqlib.Expre
 			return err
 		}
 		defer f.Close()
-		closer = f
 		reader = f
 	}
-	_ = closer
 
 	printer := yqlib.NewPrinter(encoder, yqlib.NewSinglePrinterWriter(out))
-	if _, err := yqlib.NewStreamEvaluator().Evaluate(filename, reader, node, printer, decoder); err != nil {
-		return err
-	}
-
-	if opts.inPlace {
-		st, err := os.Stat(filename)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(filename, buf.Bytes(), st.Mode().Perm())
-	}
-	return nil
+	_, err = yqlib.NewStreamEvaluator().Evaluate(filename, reader, node, printer, decoder)
+	return err
 }

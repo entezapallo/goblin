@@ -15,9 +15,10 @@ dir /srv/alineamiento
 frompath mi-herramienta
 
 service mail {
-  bin:shoutrrr,
-  applet:smtp,
-  params{ url:$MAIL_URL, to:yo@example.com, to:otro@example.com }
+  bin: shoutrrr
+  params:
+    url: $MAIL_URL
+    title: "Job terminado"
 }
 
 on_orphan keep
@@ -32,7 +33,7 @@ let
     labels part=1
     abort_when {and {gte failed_count 2} {match 'CUDA out of memory' in stderr}}
     fail_when {extreme}
-    notify_when {not {eq oom_count 0}} then notify via {mail, desktop} to 1 data=log
+    notify_when {not {eq oom_count 0}} then notify via {mail, desktop} data=log
     on_job_exit echo OK
     on_error echo FAIL
     on_leftover term 10
@@ -71,23 +72,38 @@ pueden redefinir. Un `service` declara:
 
 ```sh
 service nombre {
-  bin:comando,
-  applet:operacion,
-  params{ parametro-del-bin:nombre-en-notify-o-$VAR, ... }
+  bin: comando
+  applet: operacion
+  params:
+    parametro-del-bin: valor-o-$VAR
+    to: [uno@example.com, otro@example.com]
 }
 ```
 
-`params{a:b}` mapea `a` (parámetro del binario) a `b` (nombre usado en la
-regla o variable de entorno). Los secretos viajan como **nombre de variable**,
-nunca como valor en `notifications.jsonl`.
+El cuerpo de `service` es **YAML**: se admiten comas, `#`, `:`, comillas y
+listas dentro de los valores sin escapes especiales. `params` es un mapping;
+cada clave puede tener un escalar o una lista de escalares (una lista produce
+un parámetro por ítem).
 
-`bin:shoutrrr` es especial: no nombra un binario sino el middleware de red
-interno de `raven`, que entrega en proceso. El medio lo fija el esquema de
-la `url` en params (`smtp`, `teams`, `slack`, `telegram`, `discord`,
-`mattermost`, `zulip`, `ntfy`, `pushover`, `generic`; default
-`$SHOUTRRR_URL`), con `title` opcional. El `applet:` declarado (p. ej. el
-histórico `smtp`) se acepta por compatibilidad pero no participa; los `to:`
-siguen indexando destinatarios con `notify … to N`.
+Los valores de `params` se pasan al binario como `--clave valor` (los
+`to:` se excluyen de ese pasaje y se entregan aparte). Los secretos viajan
+como **nombre de variable** (`$MAIL_URL`), nunca como valor en
+`notifications.jsonl`: `raven` los expande contra su propio entorno al
+entregar. Las declaraciones se validan al arrancar el script: un servicio
+malformado falla antes de nacer el goblin, no cuando dispara la regla.
+
+`bin: shoutrrr` es especial: no nombra un binario sino el middleware de red
+interno de `raven`, que entrega en proceso. El medio lo fija el esquema de la
+`url` (`smtp`, `teams`, `slack`, `telegram`, `discord`, `mattermost`, `zulip`,
+`ntfy`, `pushover`, `generic`), con `title` opcional. `url` es obligatoria y
+`applet:` no aplica (error de compilación): para shoutrrr los destinatarios
+van en la URL, así que `to:` tampoco aplica. Otros params (`level`, `from`, …)
+se pasan al servicio como variables de plantilla.
+
+`to N` indexa desde 0 los `to:` declarados y sólo tiene efecto en servicios
+`exec`; sin `to` en la regla se usan todos los declarados, y un valor no
+numérico se toma como destinatario literal. Un índice fuera de rango es error
+de compilación, no una entrega vacía.
 
 `cpu` acepta decimales: `cpu=1.5` → `cpu.max = "150000 100000"`.
 
@@ -127,15 +143,15 @@ Sin precedencia implícita: `{}` es la única agrupación y los lógicos son
 - **Lógicos:** `and`, `or`, `xor`, `not`.
 - **Acción:** `then notify via <servicio> [to <valor>] [data <valor>]`, o
   `then notify via {s1,s2} …` para varios servicios (se deduplican y se
-  entregan en orden). `to N` indexa desde 0 los `to:` del servicio.
-  `data=log` ≡ `data log` inyecta el `stderr_tail` del paso.
+  entregan en orden). `to N` indexa desde 0 los `to:` del servicio (sólo
+  servicios `exec`). `data=log` ≡ `data log` inyecta el `stderr_tail` del paso.
 
 Ejemplo:
 
 ```sh
 abort_when {and {gte failed_count 2} {match 'out of memory' in stderr}}
 fail_when {or {extreme} {gt time 2h}}
-notify_when {not {eq oom_count 0}} then notify via mail to 0 data=log
+notify_when {not {eq oom_count 0}} then notify via mail data=log
 ```
 
 `extreme` es una heurística fija: dispara si ≥40% de los workers fallan de
